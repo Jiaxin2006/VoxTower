@@ -444,6 +444,28 @@ def cmd_install_plugin(_args: argparse.Namespace) -> int:
     except OSError:
         pass
 
+    # Restart any running persistent `voicepilot mcp` process so MCP hosts spawn fresh code immediately
+    try:
+        _sp.run(["pkill", "-f", "voicepilot mcp"], stdin=_sp.DEVNULL, capture_output=True, timeout=3)
+    except Exception:
+        pass
+
+    return 0
+
+
+def cmd_wait(args: argparse.Namespace) -> int:
+    """Event-driven watcher: returns immediately as soon as at least `min_items` pending items arrive."""
+    orch = _build_orchestrator(args.config, args.db, no_speak=True, auto_sync=False)
+    deadline = time.monotonic() + float(args.timeout)
+    target_count = max(1, int(args.count))
+    while time.monotonic() < deadline:
+        cnt = orch.store.pending_count()
+        if cnt >= target_count:
+            print(f"📬 收到新返回消息：当前 FIFO 队列共有 {cnt} 条待播报消息。")
+            return 0
+        time.sleep(0.35)
+    cnt = orch.store.pending_count()
+    print(f"⏱️ 等待达到上限 ({args.timeout}s)，当前 FIFO 队列共有 {cnt} 条待播报消息。")
     return 0
 
 
@@ -551,6 +573,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_next.add_argument("--repeat", action="store_true", help="重新朗读当前消息")
     p_next.add_argument("--details", action="store_true", help="打印当前消息的完整原始输出/Diff")
 
+    p_wait = sub.add_parser("wait", help="阻塞监听，一旦后台会话完成入队立即返回唤醒（事件驱动，免固定定时器）")
+    p_wait.add_argument("--count", "-c", type=int, default=1, help="至少到达多少条消息时立即返回 (默认 1)")
+    p_wait.add_argument("--timeout", "-t", type=int, default=180, help="最长等待秒数 (默认 180)")
+
     p_say = sub.add_parser("say", help="直接解析并执行一句自然语言多意图语音口令")
     p_say.add_argument("utterance", nargs="+", help="口语指令文本")
 
@@ -571,6 +597,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "list": cmd_list,
         "send": cmd_send,
         "next": cmd_next,
+        "wait": cmd_wait,
         "say": cmd_say,
         "mcp": cmd_mcp,
         "mcp-http": cmd_mcp_http,

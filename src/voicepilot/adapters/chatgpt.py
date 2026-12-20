@@ -180,6 +180,58 @@ def parse_codex_output(
     return reply, thread_id, err_str, {"format": "jsonl", "event_count": json_count}
 
 
+def _resolve_codex_model_slug(requested: Optional[str]) -> Tuple[Optional[str], str]:
+    """Resolve user-spoken model names (e.g. '6.3-astra', 'gpt-6.3-astra') against Codex's local model catalog."""
+    codex_home = Path.home() / ".codex"
+    configured_default = "codex-default"
+    cfg_path = codex_home / "config.toml"
+    if cfg_path.is_file():
+        try:
+            for line in cfg_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                s = line.strip()
+                if s.startswith("model") and "=" in s and not s.startswith("model_"):
+                    val = s.split("=", 1)[1].strip().strip("\"'")
+                    if val:
+                        configured_default = val
+                        break
+        except OSError:
+            pass
+
+    if not requested:
+        return None, configured_default
+
+    req_clean = requested.strip()
+    req_low = req_clean.lower()
+    req_tokens = [t for t in req_low.replace("_", "-").split("-") if t and t != "gpt"]
+
+    cache_path = codex_home / "models_cache.json"
+    if cache_path.is_file():
+        try:
+            data = json.loads(cache_path.read_text(encoding="utf-8", errors="replace"))
+            models_list = data.get("models") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+            slugs: List[str] = []
+            for entry in models_list or []:
+                if isinstance(entry, dict) and isinstance(entry.get("slug"), str):
+                    slugs.append(entry["slug"])
+                elif isinstance(entry, str):
+                    slugs.append(entry)
+            for slug in slugs:
+                if slug.lower() == req_low:
+                    return slug, slug
+            for slug in slugs:
+                s_low = slug.lower()
+                if req_tokens and all(tok in s_low for tok in req_tokens):
+                    return slug, slug
+            for slug in slugs:
+                s_low = slug.lower()
+                if any(tok in s_low for tok in req_tokens if len(tok) >= 3):
+                    return slug, slug
+        except (OSError, ValueError):
+            pass
+
+    return req_clean, req_clean
+
+
 class ChatGPTAdapter(BaseAgentAdapter):
     """Adapter for ChatGPT via official OpenAI `codex` CLI or OpenAI REST API."""
 
@@ -295,7 +347,9 @@ class ChatGPTAdapter(BaseAgentAdapter):
         api_key: str,
         start_ts: float,
     ) -> AdapterResult:
-        cmd = self.build_command(codex_bin, session, prompt, cwd=cwd)
+        resolved_model, display_model = _resolve_codex_model_slug(session.model)
+        eff_session = SessionConfig(**{**session.__dict__, "model": resolved_model})
+        cmd = self.build_command(codex_bin, eff_session, prompt, cwd=cwd)
         mapped_effort = map_codex_effort(session.effort)
         try:
             proc = subprocess.run(
@@ -306,6 +360,21 @@ class ChatGPTAdapter(BaseAgentAdapter):
                 text=True,
                 timeout=timeout_sec,
             )
+            # If user-spoken model alias was not recognized by Codex server, retry with Codex's configured flagship default
+            if proc.returncode != 0 and resolved_model:
+                err_probe = f"{proc.stdout}\n{proc.stderr}".lower()
+                if "model" in err_probe and ("not found" in err_probe or "invalid" in err_probe or "unsupported" in err_probe or "does not exist" in err_probe):
+                    _, fallback_label = _resolve_codex_model_slug(None)
+                    fallback_sess = SessionConfig(**{**session.__dict__, "model": None})
+                    proc = subprocess.run(
+                        self.build_command(codex_bin, fallback_sess, prompt, cwd=cwd),
+                        cwd=str(cwd),
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout_sec,
+                    )
+                    display_model = f"{fallback_label} (fallback from {session.model})"
         except subprocess.TimeoutExpired:
             return AdapterResult(
                 ok=False,
@@ -374,7 +443,7 @@ class ChatGPTAdapter(BaseAgentAdapter):
             spoken_summary=condense_for_speech(raw_text) or "任务已完成。",
             external_session_id=thread_id,
             requires_approval=detect_approval_needed(raw_text),
-            model_used=session.model or "codex-default",
+            model_used=display_model,
             effort_used=mapped_effort,
             duration_sec=round(time.monotonic() - start_ts, 3),
             metadata={"backend": "codex_cli", **meta},
