@@ -378,6 +378,81 @@ class VoicePilotOrchestrator:
         return self.store.list_sessions()
 
     # ------------------------------------------------------------------
+    # Unresolved Tasks Audit Ledger (Zero-Dropped-Instructions)
+    # ------------------------------------------------------------------
+
+    def audit_unresolved_tasks(
+        self,
+        session_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Audit all sessions for failed or crash-recovered tasks not yet closed."""
+        tasks = self.store.list_unresolved_tasks(
+            session_name=session_name,
+            auto_recover=True,
+        )
+        task_dicts = [t.to_dict() for t in tasks]
+        if tasks:
+            names = ", ".join(t.session_name for t in tasks)
+            warning: Optional[str] = (
+                f"⚠️ ZERO-DROP ALERT: 检测到 {len(tasks)} 个未闭环异常/中断任务（{names}）！"
+                "严禁静默遗忘：请立即核查 last_prompt 与 last_error，主动重试恢复或向用户汇报后执行 voxtower resolve。"
+            )
+        else:
+            warning = None
+        return {
+            "has_unresolved": bool(tasks),
+            "unresolved_count": len(tasks),
+            "unresolved_tasks": task_dicts,
+            "unresolved_warning": warning,
+        }
+
+    def unresolved_alert_payload(
+        self,
+        session_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Return compact alert fields to attach to list/check/pop/doctor responses."""
+        audit = self.audit_unresolved_tasks(session_name=session_name)
+        return {
+            "unresolved_count": audit["unresolved_count"],
+            "unresolved_tasks": audit["unresolved_tasks"],
+            "unresolved_warning": audit["unresolved_warning"],
+        }
+
+    def resolve_unresolved_task(
+        self,
+        session_name: str,
+        *,
+        reason: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Mark a single session's unresolved failure/crash incident as closed."""
+        resolved = self.store.resolve_unresolved_task(session_name, reason=reason)
+        remaining = self.audit_unresolved_tasks()
+        return {
+            "ok": True,
+            "resolved": resolved,
+            "remaining_unresolved_count": remaining["unresolved_count"],
+            "unresolved_tasks": remaining["unresolved_tasks"],
+            "unresolved_warning": remaining["unresolved_warning"],
+        }
+
+    def resolve_all_unresolved_tasks(
+        self,
+        *,
+        reason: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Mark all currently unresolved failure/crash incidents as closed."""
+        resolved_list = self.store.resolve_all_unresolved_tasks(reason=reason)
+        remaining = self.audit_unresolved_tasks()
+        return {
+            "ok": True,
+            "resolved_count": len(resolved_list),
+            "resolved": resolved_list,
+            "remaining_unresolved_count": remaining["unresolved_count"],
+            "unresolved_tasks": remaining["unresolved_tasks"],
+            "unresolved_warning": remaining["unresolved_warning"],
+        }
+
+    # ------------------------------------------------------------------
     # Background Dispatch & Strict FIFO Enqueue
     # ------------------------------------------------------------------
 

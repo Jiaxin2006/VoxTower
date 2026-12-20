@@ -85,16 +85,52 @@ def _build_orchestrator(
     return orch
 
 
+def _render_unresolved_alert_lines(audit: Dict[str, Any], *, boxed: bool = False) -> List[str]:
+    tasks = audit.get("unresolved_tasks") or []
+    if not tasks:
+        return []
+    prefix = "│ " if boxed else ""
+    lines: List[str] = []
+    header = (
+        f"⚠️  未闭环任务告警 (unresolved_tasks={len(tasks)}) — "
+        "严禁静默遗忘！请重试或确认后执行 `voxtower resolve`"
+    )
+    lines.append(f"{prefix}{_c(header, '1;31')}")
+    for t in tasks:
+        sname = t["session_name"]
+        reason = t["reason"]
+        err = (t.get("last_error") or "").replace("\n", " ").strip()[:160]
+        prompt = (t.get("last_prompt") or "").replace("\n", " ").strip()[:120]
+        lines.append(
+            f"{prefix}  • [{_c(sname, '1;31')}] reason={reason} | status={t['session_status']} | failed_at={t.get('failed_at') or '-'}"
+        )
+        if prompt:
+            lines.append(f"{prefix}      原指令: {prompt}")
+        if err:
+            lines.append(f"{prefix}      错误/中断: {err}")
+        if t.get("partial_output_preview"):
+            preview = t["partial_output_preview"].replace("\n", " ")[:140]
+            lines.append(f"{prefix}      中断前输出: {preview}")
+        lines.append(f"{prefix}      建议: {t.get('suggested_action') or f'voxtower resolve {sname}'}")
+    return lines
+
+
 def render_dashboard(orch: VoicePilotOrchestrator, last_feedback: Optional[str] = None) -> str:
+    audit = orch.audit_unresolved_tasks()
     sessions = orch.list_sessions()
     pending = orch.store.pending_count()
     current: Optional[InboxItem] = orch.store.get_current_reading()
     tts_state = "🔊 开启" if (orch.settings.auto_speak and not orch.voice.dry_run) else "🔇 静音"
 
     lines: List[str] = []
+    unresolved_badge = (
+        f" ── ⚠️ 未闭环: {audit['unresolved_count']} 条"
+        if audit["has_unresolved"]
+        else ""
+    )
     header = (
         f"╭─ VoicePilot v{__version__} ── 总控: {orch.settings.orchestrator_provider.value} "
-        f"── 语音播报: {tts_state} ── FIFO 待播队列: {pending} 条 ─╮"
+        f"── 语音播报: {tts_state} ── FIFO 待播队列: {pending} 条{unresolved_badge} ─╮"
     )
     lines.append(_c(header, "1;36"))
 
@@ -115,6 +151,10 @@ def render_dashboard(orch: VoicePilotOrchestrator, last_feedback: Optional[str] 
                 f"{s.provider.value:<12} model={_c(f'{model_txt:<14}', '35')} "
                 f"effort={_c(f'{effort_txt:<6}', '33')} {badge}  {proj_short}"
             )
+
+    if audit["has_unresolved"]:
+        lines.append("├──────────────────────────────────────────────────────────────────────────────┤")
+        lines.extend(_render_unresolved_alert_lines(audit, boxed=True))
 
     lines.append("├──────────────────────────────────────────────────────────────────────────────┤")
     if current:
@@ -222,7 +262,67 @@ def cmd_set(args: argparse.Namespace) -> int:
 
 def cmd_list(args: argparse.Namespace) -> int:
     orch = _build_orchestrator(args.config, args.db, no_speak=True)
+    if getattr(args, "as_json", False):
+        alert = orch.unresolved_alert_payload()
+        sessions = [s.to_dict() for s in orch.list_sessions()]
+        reading = orch.store.get_current_reading()
+        payload = {
+            "sessions": sessions,
+            "session_count": len(sessions),
+            "pending_inbox_count": orch.store.pending_count(),
+            "current_reading": reading.to_dict() if reading else None,
+            **alert,
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
     print(render_dashboard(orch))
+    return 0
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    orch = _build_orchestrator(args.config, args.db, no_speak=True, auto_sync=False)
+    audit = orch.audit_unresolved_tasks(session_name=args.session)
+    if getattr(args, "as_json", False):
+        print(json.dumps(audit, ensure_ascii=False, indent=2))
+        return 0
+
+    if not audit["has_unresolved"]:
+        scope = f"会话 [{args.session}] " if args.session else "所有会话"
+        print(_c(f"✅ 零漏指令审计通过：{scope}均已闭环，无未完结异常/中断任务。", "1;32"))
+        return 0
+
+    print("─" * 78)
+    for line in _render_unresolved_alert_lines(audit, boxed=False):
+        print(line)
+    print("─" * 78)
+    return 0
+
+
+def cmd_resolve(args: argparse.Namespace) -> int:
+    orch = _build_orchestrator(args.config, args.db, no_speak=True, auto_sync=False)
+    if getattr(args, "resolve_all", False):
+        result = orch.resolve_all_unresolved_tasks(reason=args.reason)
+        if getattr(args, "as_json", False):
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+        print(
+            f"✅ 已将 {result['resolved_count']} 个未闭环任务标记为已解决（剩余未闭环: {result['remaining_unresolved_count']}）。"
+        )
+        return 0
+
+    if not args.session:
+        print("❌ 错误: 请指定要关闭的会话名称，或传入 --all 一次性关闭所有未闭环任务。", file=sys.stderr)
+        return 2
+
+    result = orch.resolve_unresolved_task(args.session, reason=args.reason)
+    if getattr(args, "as_json", False):
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    resolved = result["resolved"]
+    print(
+        f"✅ 已关闭会话 [{resolved['session_name']}] 的未闭环异常记录"
+        f"（原因: {resolved['reason']}，剩余未闭环: {result['remaining_unresolved_count']}）。"
+    )
     return 0
 
 
@@ -252,6 +352,7 @@ def _format_duration(seconds: float) -> str:
 
 def cmd_check(args: argparse.Namespace) -> int:
     orch = _build_orchestrator(args.config, args.db, no_speak=True, auto_sync=False)
+    audit = orch.audit_unresolved_tasks(session_name=args.session)
     jobs = orch.store.list_inflight_jobs(session_name=args.session, active_only=True)
     now = datetime.now(timezone.utc)
 
@@ -282,7 +383,21 @@ def cmd_check(args: argparse.Namespace) -> int:
         )
 
     if getattr(args, "as_json", False):
-        print(json.dumps(records, ensure_ascii=False, indent=2))
+        if audit["has_unresolved"]:
+            print(
+                json.dumps(
+                    {
+                        "inflight_jobs": records,
+                        "unresolved_count": audit["unresolved_count"],
+                        "unresolved_tasks": audit["unresolved_tasks"],
+                        "unresolved_warning": audit["unresolved_warning"],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print(json.dumps(records, ensure_ascii=False, indent=2))
         return 0
 
     pending = orch.store.pending_count()
@@ -293,6 +408,11 @@ def cmd_check(args: argparse.Namespace) -> int:
             print(f"📭 会话 [{args.session}] 当前没有运行中的任务（会话状态: {st}，FIFO 待播队列: {pending} 条）。")
         else:
             print(f"📭 当前没有运行中的任务（FIFO 待播队列: {pending} 条）。")
+        if audit["has_unresolved"]:
+            print("─" * 78)
+            for line in _render_unresolved_alert_lines(audit, boxed=False):
+                print(line)
+            print("─" * 78)
         return 0
 
     print(_c(f"🔎 运行中任务巡检（共 {len(records)} 个，FIFO 待播队列: {pending} 条）", "1;36"))
@@ -313,6 +433,10 @@ def cmd_check(args: argparse.Namespace) -> int:
                 print(f"      │ {line}")
         else:
             print("    最新流式进展: （等待子进程输出中…）")
+    if audit["has_unresolved"]:
+        print("─" * 78)
+        for line in _render_unresolved_alert_lines(audit, boxed=False):
+            print(line)
     print("─" * 78)
     return 0
 
@@ -568,6 +692,38 @@ def cmd_mcp_http(args: argparse.Namespace) -> int:
     return 0
 
 
+_CROSS_PLATFORM_SKILL_FALLBACK = """---
+name: voicepilot
+description: >-
+  Use when the user wants to use the current conversation as a VoxTower /
+  VoicePilot cross-agent master console to discover, open, configure, dispatch
+  tasks across Antigravity, ChatGPT/Codex, and Claude Code, audit unresolved
+  failures, and read results one-by-one from the strict FIFO inbox queue.
+---
+
+# VoxTower (VoicePilot) Master Console Skill
+
+## Zero-Dropped-Instructions Protocol (严格指令对账铁律)
+
+- 任何因为超时、配额限制、上下文压缩（compaction）或异常中断进入 `error` 状态或崩溃恢复（`crash_recovered`）的后台会话，**绝不允许被静默遗忘**。
+- 每次唤醒、上下文压缩恢复、派发新任务前，以及每次调用 `voicepilot_pop_inbox` / `voxtower next` 时，必须核查返回中的 `unresolved_tasks` 字段，或主动运行 `voicepilot_audit` / `voxtower audit`。
+- 发现 `unresolved_tasks` 非空时，必须根据 `last_prompt` 与 `last_error` 主动重试恢复，或如实向用户汇报并在用户确认放弃/已处理后执行 `voicepilot_resolve` / `voxtower resolve <session> --reason "..."`。
+"""
+
+
+def _render_cross_platform_skill(skill_src: Path, rules_src: Path) -> str:
+    """Build the SKILL.md installed for Codex / Claude Code with Zero-Dropped-Instructions rules."""
+    if skill_src.is_file():
+        content = skill_src.read_text(encoding="utf-8")
+    else:
+        content = _CROSS_PLATFORM_SKILL_FALLBACK
+
+    if "unresolved_tasks" not in content and rules_src.is_file():
+        rules_body = rules_src.read_text(encoding="utf-8").strip()
+        content = f"{content.rstrip()}\n\n{rules_body}\n"
+    return content
+
+
 def cmd_install_plugin(_args: argparse.Namespace) -> int:
     import shutil as _shutil
     import subprocess as _sp
@@ -576,14 +732,21 @@ def cmd_install_plugin(_args: argparse.Namespace) -> int:
     launcher = str(repo_root / "voicepilot")
     py_bin = sys.executable or "python3"
     src_plugin = repo_root / "antigravity-plugin"
+    src_rules = src_plugin / "rules"
     skill_src = src_plugin / "skills" / "voicepilot" / "SKILL.md"
 
-    # 1. Antigravity Plugin + MCP
+    # 1. Antigravity Plugin + Rules + MCP
     dst_plugin = Path.home() / ".gemini" / "config" / "plugins" / "voicepilot"
     dst_plugin.parent.mkdir(parents=True, exist_ok=True)
     if dst_plugin.exists():
         _shutil.rmtree(dst_plugin)
     _shutil.copytree(src_plugin, dst_plugin)
+    dst_rules = dst_plugin / "rules"
+    if src_rules.is_dir():
+        dst_rules.mkdir(parents=True, exist_ok=True)
+        for rule_file in src_rules.iterdir():
+            if rule_file.is_file():
+                _shutil.copy2(rule_file, dst_rules / rule_file.name)
     mcp_cfg = {
         "mcpServers": {
             "voicepilot-mcp": {
@@ -597,12 +760,16 @@ def cmd_install_plugin(_args: argparse.Namespace) -> int:
         encoding="utf-8",
     )
     print(f"✅ [Antigravity] 已安装原生插件与 MCP 服务: {dst_plugin}")
+    if dst_rules.is_dir():
+        print(f"✅ [Antigravity] 已同步防漏规则目录: {dst_rules}")
+
+    rendered_skill = _render_cross_platform_skill(skill_src, src_rules / "AGENTS.md")
 
     # 2. ChatGPT / OpenAI Codex MCP + Skill (lets ChatGPT/Codex command Antigravity & Claude too!)
     codex_skill_dst = Path.home() / ".codex" / "skills" / "voicepilot"
     try:
         codex_skill_dst.mkdir(parents=True, exist_ok=True)
-        _shutil.copy2(skill_src, codex_skill_dst / "SKILL.md")
+        (codex_skill_dst / "SKILL.md").write_text(rendered_skill, encoding="utf-8")
         print(f"✅ [ChatGPT / Codex] 已安装总控 Skill: {codex_skill_dst / 'SKILL.md'}")
     except OSError:
         pass
@@ -629,7 +796,7 @@ def cmd_install_plugin(_args: argparse.Namespace) -> int:
     claude_skill_dst = Path.home() / ".claude" / "skills" / "voicepilot"
     try:
         claude_skill_dst.mkdir(parents=True, exist_ok=True)
-        _shutil.copy2(skill_src, claude_skill_dst / "SKILL.md")
+        (claude_skill_dst / "SKILL.md").write_text(rendered_skill, encoding="utf-8")
         print(f"✅ [Claude Code] 已安装总控 Skill: {claude_skill_dst / 'SKILL.md'}")
     except OSError:
         pass
@@ -734,7 +901,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_http.add_argument("--port", type=int, default=8765, help="监听端口 (默认 8765)")
     sub.add_parser("install-plugin", help="一键安装 VoicePilot 总控插件与 MCP 到 Antigravity / ChatGPT(Codex) / Claude Code")
     sub.add_parser("install-mcp", help="输出一键挂载到 Antigravity / Claude Code 主窗口的 MCP 配置命令")
-    sub.add_parser("list", help="查看所有纳管项目会话与当前 FIFO 队列面板")
+    p_list = sub.add_parser("list", help="查看所有纳管项目会话、FIFO 队列面板与未闭环任务告警")
+    p_list.add_argument("--json", action="store_true", dest="as_json", help="以 JSON 格式输出（含 unresolved_tasks）")
+
+    p_audit = sub.add_parser("audit", help="审计所有未闭环的异常失败或崩溃恢复任务（绝对零漏指令账本）")
+    p_audit.add_argument("session", nargs="?", help="可选：只审计指定会话")
+    p_audit.add_argument("--json", action="store_true", dest="as_json", help="以 JSON 格式输出")
+
+    p_resolve = sub.add_parser("resolve", help="显式关闭/消警已人工核查或确认放弃的未闭环异常任务")
+    p_resolve.add_argument("session", nargs="?", help="要关闭未闭环告警的会话名称")
+    p_resolve.add_argument("--all", action="store_true", dest="resolve_all", help="关闭当前所有未闭环异常任务")
+    p_resolve.add_argument("--reason", "-r", help="关闭原因/审计备注")
+    p_resolve.add_argument("--json", action="store_true", dest="as_json", help="以 JSON 格式输出")
+
     sub.add_parser("demo", help="运行跨项目并发派活 + 模型/思考强度切换 + FIFO 顺序播报演示")
 
     p_add = sub.add_parser("add", help="注册一个项目目录会话")
@@ -798,6 +977,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         "add": cmd_add,
         "set": cmd_set,
         "list": cmd_list,
+        "audit": cmd_audit,
+        "resolve": cmd_resolve,
         "send": cmd_send,
         "check": cmd_check,
         "next": cmd_next,

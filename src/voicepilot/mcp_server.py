@@ -284,6 +284,41 @@ MCP_TOOLS: List[Dict[str, Any]] = [
         },
         required=["utterance"],
     ),
+    _ToolDef(
+        name="voicepilot_audit",
+        description=(
+            "Audit the Zero-Dropped-Instructions ledger for any sessions whose last dispatch "
+            "ended in error or underwent crash recovery without subsequent successful completion."
+        ),
+        properties={
+            "session_name": {
+                "type": "string",
+                "description": "Optional specific session name to audit.",
+            },
+        },
+    ),
+    _ToolDef(
+        name="voicepilot_resolve",
+        description=(
+            "Explicitly close/resolve an unresolved error or crash-recovered task in the audit "
+            "ledger after retrying, confirming abandonment with the user, or handling it manually."
+        ),
+        properties={
+            "session_name": {
+                "type": "string",
+                "description": "Target session name to mark resolved (omit if resolve_all=true).",
+            },
+            "resolve_all": {
+                "type": "boolean",
+                "description": "If true, resolve all currently unresolved tasks.",
+                "default": False,
+            },
+            "reason": {
+                "type": "string",
+                "description": "Short audit note explaining why this task is resolved.",
+            },
+        },
+    ),
 ]
 
 
@@ -344,6 +379,8 @@ class MCPServer:
             "voicepilot_peek_inbox": self._tool_peek_inbox,
             "voicepilot_get_details": self._tool_get_details,
             "voicepilot_voice_command": self._tool_voice_command,
+            "voicepilot_audit": self._tool_audit,
+            "voicepilot_resolve": self._tool_resolve,
         }
 
     # ------------------------------------------------------------------
@@ -353,6 +390,7 @@ class MCPServer:
     def _tool_doctor(self, _args: Dict[str, Any]) -> Dict[str, Any]:
         statuses = [h.to_dict() for h in diagnose_providers(self.orchestrator.settings)]
         ready = [s["provider"] for s in statuses if s["authenticated"]]
+        alert = self.orchestrator.unresolved_alert_payload()
         return {
             "providers": statuses,
             "ready_providers": ready,
@@ -361,6 +399,7 @@ class MCPServer:
                 if ready
                 else "未检测到已登录的外部 CLI，仍可使用 mock 模式或运行对应 CLI login。"
             ),
+            **alert,
         }
 
     def _tool_sync_sessions(self, _args: Dict[str, Any]) -> Dict[str, Any]:
@@ -444,6 +483,7 @@ class MCPServer:
         }
 
     def _tool_list_sessions(self, _args: Dict[str, Any]) -> Dict[str, Any]:
+        alert = self.orchestrator.unresolved_alert_payload()
         sessions = [s.to_dict() for s in self.orchestrator.list_sessions()]
         reading = self.orchestrator.store.get_current_reading()
         pending_count = self.orchestrator.store.pending_count()
@@ -452,6 +492,7 @@ class MCPServer:
             "session_count": len(sessions),
             "pending_inbox_count": pending_count,
             "current_reading": reading.to_dict() if reading else None,
+            **alert,
         }
 
     def _tool_dispatch(self, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -548,6 +589,7 @@ class MCPServer:
             raise ValueError(f"Unsupported action '{action}'. Use 'next', 'skip', or 'repeat'.")
 
         remaining = self.orchestrator.store.pending_count()
+        alert = self.orchestrator.unresolved_alert_payload()
         if res is None:
             empty_msg = (
                 "当前没有正在播报的消息。"
@@ -563,6 +605,7 @@ class MCPServer:
                 "item": None,
                 "requires_approval": False,
                 "remaining_count": remaining,
+                **alert,
             }
 
         item, announcement = res
@@ -576,6 +619,7 @@ class MCPServer:
             "event_type": item.event_type.value,
             "requires_approval": item.event_type == EventType.APPROVAL_NEEDED,
             "remaining_count": remaining,
+            **alert,
         }
 
     def _tool_peek_inbox(self, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -628,6 +672,20 @@ class MCPServer:
             "parsed_commands": [c.to_dict() for c in parsed],
             "results": results,
         }
+
+    def _tool_audit(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        session_name = str(args.get("session_name") or "").strip() or None
+        return self.orchestrator.audit_unresolved_tasks(session_name=session_name)
+
+    def _tool_resolve(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        resolve_all = bool(args.get("resolve_all", False))
+        session_name = str(args.get("session_name") or "").strip()
+        reason = str(args.get("reason") or "").strip() or None
+        if resolve_all:
+            return self.orchestrator.resolve_all_unresolved_tasks(reason=reason)
+        if not session_name:
+            raise ValueError("Provide 'session_name' or set 'resolve_all=true'.")
+        return self.orchestrator.resolve_unresolved_task(session_name, reason=reason)
 
     # ------------------------------------------------------------------
     # JSON-RPC 2.0 Request Router
@@ -684,7 +742,10 @@ class MCPServer:
                         "VoicePilot cross-agent voice dispatcher & strict FIFO inbox queue. "
                         "Use voicepilot_dispatch or voicepilot_voice_command to command "
                         "ChatGPT/Codex, Claude Code, and multiple Antigravity sessions, "
-                        "and voicepilot_pop_inbox to read back completed replies in FIFO order."
+                        "and voicepilot_pop_inbox to read back completed replies in FIFO order. "
+                        "ZERO-DROPPED-INSTRUCTIONS: Always inspect 'unresolved_tasks' returned by "
+                        "voicepilot_list_sessions, voicepilot_pop_inbox, voicepilot_doctor, or "
+                        "voicepilot_audit; never silently drop errored or crash-recovered sessions."
                     ),
                 },
             )

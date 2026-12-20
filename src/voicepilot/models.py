@@ -240,3 +240,23 @@ class InflightJob:
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
+
+
+@dataclass
+class UnresolvedTask:
+    """Audit record for a session whose last dispatch failed or crashed without subsequent closure."""
+
+    session_name: str
+    provider: str
+    project_dir: str
+    reason: str
+    session_status: str
+    last_prompt: Optional[str] = None
+    last_error: Optional[str] = None
+    failed_at: str = ""
+    recovered_job_id: Optional[str] = None
+    partial_output_preview: str = ""
+    suggested_action: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)

@@ -21,6 +21,7 @@ from voicepilot.models import (
     Provider,
     SessionConfig,
     SessionStatus,
+    UnresolvedTask,
 )
 
 
@@ -116,6 +117,17 @@ CREATE TABLE IF NOT EXISTS inflight_jobs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_inflight_status_session ON inflight_jobs(status, session_name);
+
+CREATE TABLE IF NOT EXISTS task_resolutions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_name TEXT NOT NULL,
+    resolved_at TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    last_error_turn_id INTEGER NOT NULL DEFAULT 0,
+    last_recovered_job_id TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_resolutions_session_id ON task_resolutions(session_name, id);
 """
 
 
@@ -1267,3 +1279,328 @@ class StateStore:
                     self._close_if_ephemeral(conn)
 
         return recovered_items
+
+    # ------------------------------------------------------------------
+    # Unresolved Tasks Audit Ledger (Zero-Dropped-Instructions)
+    # ------------------------------------------------------------------
+
+    def list_unresolved_tasks(
+        self,
+        *,
+        session_name: Optional[str] = None,
+        auto_recover: bool = True,
+    ) -> List[UnresolvedTask]:
+        """Return all sessions whose last dispatch ended in error or crash recovery without closure."""
+        if auto_recover:
+            self.recover_dead_inflight_jobs()
+
+        filter_low = session_name.strip().lower() if session_name else None
+        unresolved: List[UnresolvedTask] = []
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                sess_rows = conn.execute(
+                    "SELECT * FROM sessions ORDER BY name ASC"
+                ).fetchall()
+                sessions_by_low: Dict[str, SessionConfig] = {}
+                candidate_names: List[str] = []
+                seen_low: set[str] = set()
+
+                for r in sess_rows:
+                    sc = self._row_to_session(r)
+                    low = sc.name.lower()
+                    sessions_by_low[low] = sc
+                    if filter_low is None or low == filter_low:
+                        candidate_names.append(sc.name)
+                        seen_low.add(low)
+
+                rec_rows = conn.execute(
+                    "SELECT DISTINCT session_name FROM inflight_jobs WHERE status = 'recovered'"
+                ).fetchall()
+                for r in rec_rows:
+                    sname = r["session_name"]
+                    low = sname.lower()
+                    if low not in seen_low and (filter_low is None or low == filter_low):
+                        candidate_names.append(sname)
+                        seen_low.add(low)
+
+                for sname in candidate_names:
+                    low = sname.lower()
+                    sess = sessions_by_low.get(low)
+
+                    # Skip sessions actively executing a live retry right now.
+                    active_job = conn.execute(
+                        """
+                        SELECT * FROM inflight_jobs
+                        WHERE LOWER(session_name) = ? AND status = 'running'
+                        ORDER BY started_at DESC, rowid DESC
+                        LIMIT 1
+                        """,
+                        (low,),
+                    ).fetchone()
+                    if active_job is not None and (sess is None or sess.status == SessionStatus.RUNNING):
+                        continue
+
+                    res_row = conn.execute(
+                        """
+                        SELECT * FROM task_resolutions
+                        WHERE LOWER(session_name) = ?
+                        ORDER BY id DESC
+                        LIMIT 1
+                        """,
+                        (low,),
+                    ).fetchone()
+                    resolved_at = str(res_row["resolved_at"]) if res_row is not None else ""
+                    resolved_turn_id = int(res_row["last_error_turn_id"]) if res_row is not None else 0
+                    resolved_job_id = res_row["last_recovered_job_id"] if res_row is not None else None
+
+                    latest_non_user = conn.execute(
+                        """
+                        SELECT id, role, content, created_at FROM turns
+                        WHERE LOWER(session_name) = ? AND role IN ('assistant', 'error')
+                        ORDER BY id DESC
+                        LIMIT 1
+                        """,
+                        (low,),
+                    ).fetchone()
+
+                    latest_user = conn.execute(
+                        """
+                        SELECT id, content, created_at FROM turns
+                        WHERE LOWER(session_name) = ? AND role = 'user'
+                        ORDER BY id DESC
+                        LIMIT 1
+                        """,
+                        (low,),
+                    ).fetchone()
+
+                    latest_recovered_row = conn.execute(
+                        """
+                        SELECT * FROM inflight_jobs
+                        WHERE LOWER(session_name) = ? AND status = 'recovered'
+                        ORDER BY heartbeat_at DESC, rowid DESC
+                        LIMIT 1
+                        """,
+                        (low,),
+                    ).fetchone()
+                    latest_recovered = (
+                        self._row_to_inflight(latest_recovered_row)
+                        if latest_recovered_row is not None
+                        else None
+                    )
+
+                    latest_completed_row = conn.execute(
+                        """
+                        SELECT * FROM inflight_jobs
+                        WHERE LOWER(session_name) = ? AND status = 'completed'
+                        ORDER BY heartbeat_at DESC, rowid DESC
+                        LIMIT 1
+                        """,
+                        (low,),
+                    ).fetchone()
+                    latest_completed = (
+                        self._row_to_inflight(latest_completed_row)
+                        if latest_completed_row is not None
+                        else None
+                    )
+
+                    # Condition 1: crash-recovered job not followed by a completed job,
+                    # successful assistant turn, or explicit resolution.
+                    is_crash_unresolved = False
+                    if latest_recovered is not None:
+                        completed_after = (
+                            latest_completed is not None
+                            and latest_completed.heartbeat_at > latest_recovered.heartbeat_at
+                        )
+                        assistant_after = (
+                            latest_non_user is not None
+                            and latest_non_user["role"] == "assistant"
+                            and str(latest_non_user["created_at"]) > latest_recovered.heartbeat_at
+                        )
+                        resolved_after = bool(resolved_at) and (
+                            resolved_job_id == latest_recovered.job_id
+                            or resolved_at >= latest_recovered.heartbeat_at
+                        )
+                        if not completed_after and not assistant_after and not resolved_after:
+                            is_crash_unresolved = True
+
+                    # Condition 2: latest non-user turn is an unresolved error turn.
+                    is_error_turn_unresolved = (
+                        latest_non_user is not None
+                        and latest_non_user["role"] == "error"
+                        and int(latest_non_user["id"]) > resolved_turn_id
+                    )
+
+                    # Condition 3: session runtime status is explicitly ERROR.
+                    is_status_error = sess is not None and sess.status == SessionStatus.ERROR
+
+                    if not (is_crash_unresolved or is_error_turn_unresolved or is_status_error):
+                        continue
+
+                    if is_crash_unresolved:
+                        reason = "crash_recovered"
+                    elif is_error_turn_unresolved:
+                        reason = "last_dispatch_error"
+                    else:
+                        reason = "session_error_status"
+
+                    last_prompt: Optional[str] = None
+                    if is_crash_unresolved and latest_recovered and latest_recovered.prompt:
+                        last_prompt = latest_recovered.prompt
+                    elif latest_user is not None:
+                        last_prompt = str(latest_user["content"])
+
+                    last_error: Optional[str] = None
+                    if sess is not None and sess.last_error:
+                        last_error = sess.last_error
+                    elif latest_non_user is not None and latest_non_user["role"] == "error":
+                        last_error = str(latest_non_user["content"])[:400]
+                    elif is_crash_unresolved:
+                        last_error = "工作进程异常中断，尚未重新执行完成。"
+
+                    if is_crash_unresolved and latest_recovered is not None:
+                        failed_at = latest_recovered.heartbeat_at
+                    elif latest_non_user is not None and latest_non_user["role"] == "error":
+                        failed_at = str(latest_non_user["created_at"])
+                    elif sess is not None:
+                        failed_at = sess.updated_at
+                    else:
+                        failed_at = ""
+
+                    partial_preview = ""
+                    if is_crash_unresolved and latest_recovered and latest_recovered.partial_output:
+                        partial_preview = latest_recovered.partial_output.strip()[-300:]
+
+                    unresolved.append(
+                        UnresolvedTask(
+                            session_name=sess.name if sess is not None else sname,
+                            provider=sess.provider.value if sess is not None else Provider.MOCK.value,
+                            project_dir=sess.project_dir if sess is not None else "",
+                            reason=reason,
+                            session_status=sess.status.value if sess is not None else SessionStatus.ERROR.value,
+                            last_prompt=last_prompt,
+                            last_error=last_error,
+                            failed_at=failed_at,
+                            recovered_job_id=latest_recovered.job_id if is_crash_unresolved and latest_recovered else None,
+                            partial_output_preview=partial_preview,
+                            suggested_action=(
+                                f"请核查并重试（voxtower send {sname} ...），"
+                                f"或向用户确认放弃后执行 voxtower resolve {sname}"
+                            ),
+                        )
+                    )
+
+                unresolved.sort(key=lambda item: (item.failed_at, item.session_name))
+                return unresolved
+            finally:
+                self._close_if_ephemeral(conn)
+
+    def resolve_unresolved_task(
+        self,
+        session_name: str,
+        *,
+        reason: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Explicitly mark a session's unresolved error/recovered incident as closed."""
+        target = session_name.strip()
+        if not target:
+            raise ValueError("Session name cannot be empty.")
+        target_low = target.lower()
+        clean_reason = (reason or "manually resolved").strip() or "manually resolved"
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                sess_row = conn.execute(
+                    "SELECT * FROM sessions WHERE LOWER(name) = ?",
+                    (target_low,),
+                ).fetchone()
+                rec_row = conn.execute(
+                    """
+                    SELECT job_id, session_name FROM inflight_jobs
+                    WHERE LOWER(session_name) = ? AND status = 'recovered'
+                    ORDER BY heartbeat_at DESC, rowid DESC
+                    LIMIT 1
+                    """,
+                    (target_low,),
+                ).fetchone()
+                err_turn_row = conn.execute(
+                    """
+                    SELECT COALESCE(MAX(id), 0) AS max_id FROM turns
+                    WHERE LOWER(session_name) = ? AND role = 'error'
+                    """,
+                    (target_low,),
+                ).fetchone()
+
+                if sess_row is None and rec_row is None and int(err_turn_row["max_id"]) == 0:
+                    conn.execute("ROLLBACK;")
+                    raise KeyError(f"Session '{session_name}' not found.")
+
+                canonical_name = (
+                    str(sess_row["name"])
+                    if sess_row is not None
+                    else (str(rec_row["session_name"]) if rec_row is not None else target)
+                )
+                now = _utc_now()
+                last_error_turn_id = int(err_turn_row["max_id"]) if err_turn_row is not None else 0
+                last_recovered_job_id = str(rec_row["job_id"]) if rec_row is not None else None
+
+                conn.execute(
+                    """
+                    INSERT INTO task_resolutions (
+                        session_name, resolved_at, reason,
+                        last_error_turn_id, last_recovered_job_id
+                    ) VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        canonical_name,
+                        now,
+                        clean_reason,
+                        last_error_turn_id,
+                        last_recovered_job_id,
+                    ),
+                )
+
+                cleared_error = False
+                if sess_row is not None and sess_row["status"] == SessionStatus.ERROR.value:
+                    conn.execute(
+                        """
+                        UPDATE sessions
+                        SET status = ?, last_error = NULL, updated_at = ?
+                        WHERE name = ?
+                        """,
+                        (SessionStatus.IDLE.value, now, canonical_name),
+                    )
+                    cleared_error = True
+
+                conn.execute("COMMIT;")
+                return {
+                    "session_name": canonical_name,
+                    "resolved_at": now,
+                    "reason": clean_reason,
+                    "cleared_error_status": cleared_error,
+                    "last_error_turn_id": last_error_turn_id,
+                    "last_recovered_job_id": last_recovered_job_id,
+                }
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+            finally:
+                self._close_if_ephemeral(conn)
+
+    def resolve_all_unresolved_tasks(
+        self,
+        *,
+        reason: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Explicitly resolve all currently unresolved tasks."""
+        tasks = self.list_unresolved_tasks(auto_recover=True)
+        resolved: List[Dict[str, Any]] = []
+        for task in tasks:
+            resolved.append(
+                self.resolve_unresolved_task(task.session_name, reason=reason)
+            )
+        return resolved
