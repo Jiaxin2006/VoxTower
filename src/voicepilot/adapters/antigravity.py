@@ -305,15 +305,77 @@ class AntigravityAdapter(BaseAgentAdapter):
                 duration_sec=round(time.monotonic() - start_ts, 3),
             )
 
-        cmd = self.build_command(agy_bin, session, prompt)
-        try:
-            proc = subprocess.run(
-                cmd,
+        # Build clean environment so a stale GEMINI_API_KEY in shell profile does not
+        # hijack `agy` CLI away from the user's paid Google Account OAuth subscription.
+        child_env = dict(os.environ)
+        if not session.extra.get("use_api_key"):
+            child_env.pop("GEMINI_API_KEY", None)
+            child_env.pop("GOOGLE_API_KEY", None)
+
+        effective_session = session
+        injected_prompt = prompt
+        if (
+            session.external_session_id
+            and session.extra.get("discovered_from") == "antigravity_app"
+            and not session.extra.get("cli_resumable")
+        ):
+            # Bridge context from Antigravity App brain transcript if readable
+            transcript_path = (
+                Path.home()
+                / ".gemini"
+                / "antigravity"
+                / "brain"
+                / session.external_session_id
+                / ".system_generated"
+                / "logs"
+                / "transcript.jsonl"
+            )
+            context_snippets: List[str] = []
+            if transcript_path.is_file():
+                try:
+                    lines = transcript_path.read_text(encoding="utf-8", errors="replace").splitlines()[-16:]
+                    for ln in lines:
+                        if len(ln) < 1200:
+                            context_snippets.append(ln)
+                except OSError:
+                    pass
+            title_hint = session.extra.get("title") or session.name
+            ctx_header = f"[接续 Antigravity 会话《{title_hint}》]\n"
+            if context_snippets:
+                ctx_header += "最近会话上下文摘要:\n" + "\n".join(context_snippets[-6:]) + "\n\n"
+            injected_prompt = ctx_header + f"当前新指令：{prompt}"
+            effective_session = SessionConfig(
+                **{**session.__dict__, "external_session_id": None}
+            )
+
+        def _run_agy(sess_cfg: SessionConfig, p_text: str) -> subprocess.CompletedProcess[str]:
+            c = self.build_command(agy_bin, sess_cfg, p_text)
+            return subprocess.run(
+                c,
                 cwd=str(cwd),
+                env=child_env,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=timeout_sec,
             )
+
+        try:
+            proc = _run_agy(effective_session, injected_prompt)
+            # Retry once if --model alias (e.g. 'neon'/'carbon') or --resume ID was rejected by CLI
+            if proc.returncode != 0:
+                err_low = f"{proc.stderr}\n{proc.stdout}".lower()
+                if effective_session.model and ("model" in err_low or "unknown" in err_low or "invalid" in err_low or "not found" in err_low):
+                    alias_map = {"neon": "pro", "carbon": "pro", "hydrogen": "flash"}
+                    mapped = alias_map.get(effective_session.model.lower())
+                    retry_sess = SessionConfig(**{**effective_session.__dict__, "model": mapped})
+                    proc = _run_agy(retry_sess, injected_prompt)
+                    if proc.returncode != 0 and mapped is not None:
+                        retry_sess2 = SessionConfig(**{**effective_session.__dict__, "model": None})
+                        proc = _run_agy(retry_sess2, injected_prompt)
+                elif effective_session.external_session_id and ("conversation" in err_low or "resume" in err_low or "not found" in err_low):
+                    retry_sess = SessionConfig(**{**effective_session.__dict__, "external_session_id": None})
+                    proc = _run_agy(retry_sess, injected_prompt)
         except subprocess.TimeoutExpired:
             return AdapterResult(
                 ok=False,
@@ -357,7 +419,7 @@ class AntigravityAdapter(BaseAgentAdapter):
         if proc.returncode != 0 and not reply_text:
             lowered_err = combined_err.lower()
             is_sandbox_or_ipc = any(hint in lowered_err for hint in _SANDBOX_OR_IPC_HINTS)
-            if gemini_key and (is_sandbox_or_ipc or proc.returncode != 0):
+            if gemini_key and is_sandbox_or_ipc and session.extra.get("use_api_key"):
                 return self._send_gemini_rest(
                     session,
                     prompt,

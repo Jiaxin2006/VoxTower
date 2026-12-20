@@ -277,6 +277,7 @@ class ClaudeAdapter(BaseAgentAdapter):
             proc = subprocess.run(
                 cmd,
                 cwd=str(cwd),
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=timeout_sec,

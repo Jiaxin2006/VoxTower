@@ -371,11 +371,24 @@ def cmd_mcp(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_mcp_http(args: argparse.Namespace) -> int:
+    from voicepilot.mcp_server import run_mcp_http_server
+
+    run_mcp_http_server(host=args.host, port=args.port, db_path=args.db, config_path=args.config)
+    return 0
+
+
 def cmd_install_plugin(_args: argparse.Namespace) -> int:
     import shutil as _shutil
+    import subprocess as _sp
 
     repo_root = Path(__file__).resolve().parents[2]
+    launcher = str(repo_root / "voicepilot")
+    py_bin = sys.executable or "python3"
     src_plugin = repo_root / "antigravity-plugin"
+    skill_src = src_plugin / "skills" / "voicepilot" / "SKILL.md"
+
+    # 1. Antigravity Plugin + MCP
     dst_plugin = Path.home() / ".gemini" / "config" / "plugins" / "voicepilot"
     dst_plugin.parent.mkdir(parents=True, exist_ok=True)
     if dst_plugin.exists():
@@ -384,8 +397,8 @@ def cmd_install_plugin(_args: argparse.Namespace) -> int:
     mcp_cfg = {
         "mcpServers": {
             "voicepilot-mcp": {
-                "command": sys.executable or "python3",
-                "args": [str(repo_root / "voicepilot"), "mcp"],
+                "command": py_bin,
+                "args": [launcher, "mcp"],
             }
         }
     }
@@ -393,7 +406,44 @@ def cmd_install_plugin(_args: argparse.Namespace) -> int:
         json.dumps(mcp_cfg, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
-    print(f"✅ 已将 VoicePilot 原生插件与 MCP 服务安装到: {dst_plugin}")
+    print(f"✅ [Antigravity] 已安装原生插件与 MCP 服务: {dst_plugin}")
+
+    # 2. ChatGPT / OpenAI Codex MCP + Skill (lets ChatGPT/Codex command Antigravity & Claude too!)
+    codex_skill_dst = Path.home() / ".codex" / "skills" / "voicepilot"
+    try:
+        codex_skill_dst.mkdir(parents=True, exist_ok=True)
+        _shutil.copy2(skill_src, codex_skill_dst / "SKILL.md")
+        print(f"✅ [ChatGPT / Codex] 已安装总控 Skill: {codex_skill_dst / 'SKILL.md'}")
+    except OSError:
+        pass
+
+    codex_bin = _shutil.which("codex") or (
+        "/opt/homebrew/bin/codex" if Path("/opt/homebrew/bin/codex").exists() else None
+    )
+    if codex_bin:
+        try:
+            _sp.run([codex_bin, "mcp", "remove", "voicepilot"], stdin=_sp.DEVNULL, capture_output=True, timeout=5)
+            proc = _sp.run(
+                [codex_bin, "mcp", "add", "voicepilot", "--", py_bin, launcher, "mcp"],
+                stdin=_sp.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            if proc.returncode == 0:
+                print("✅ [ChatGPT / Codex] 已注册 `voicepilot` MCP Server（现在在 ChatGPT/Codex 会话里也可直接反向指挥其他平台！）")
+        except Exception:
+            pass
+
+    # 3. Claude Code Skill + MCP
+    claude_skill_dst = Path.home() / ".claude" / "skills" / "voicepilot"
+    try:
+        claude_skill_dst.mkdir(parents=True, exist_ok=True)
+        _shutil.copy2(skill_src, claude_skill_dst / "SKILL.md")
+        print(f"✅ [Claude Code] 已安装总控 Skill: {claude_skill_dst / 'SKILL.md'}")
+    except OSError:
+        pass
+
     return 0
 
 
@@ -464,8 +514,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("console", help="启动交互式终端语音调度总台 (默认)")
     sub.add_parser("sync", help="自动扫描并接管本机正在运行/已有的 Antigravity / ChatGPT / Claude 会话")
     sub.add_parser("doctor", help="检测本机 Antigravity / ChatGPT(Codex) / Claude Code 登录复用状态")
-    sub.add_parser("mcp", help="作为 MCP Server 启动，让当前 Antigravity 主窗口直接指挥跨平台多会话")
-    sub.add_parser("install-plugin", help="一键安装 VoicePilot 插件与 MCP 到本机 Antigravity")
+    sub.add_parser("mcp", help="作为 MCP Server 启动，让当前 Antigravity/ChatGPT 主窗口直接指挥跨平台多会话")
+    p_http = sub.add_parser("mcp-http", help="作为 Streamable HTTP MCP Server 启动 (/mcp)，供 ChatGPT Web/App Connector 接入")
+    p_http.add_argument("--host", default="127.0.0.1", help="监听地址 (默认 127.0.0.1)")
+    p_http.add_argument("--port", type=int, default=8765, help="监听端口 (默认 8765)")
+    sub.add_parser("install-plugin", help="一键安装 VoicePilot 总控插件与 MCP 到 Antigravity / ChatGPT(Codex) / Claude Code")
     sub.add_parser("install-mcp", help="输出一键挂载到 Antigravity / Claude Code 主窗口的 MCP 配置命令")
     sub.add_parser("list", help="查看所有纳管项目会话与当前 FIFO 队列面板")
     sub.add_parser("demo", help="运行跨项目并发派活 + 模型/思考强度切换 + FIFO 顺序播报演示")
@@ -520,6 +573,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "next": cmd_next,
         "say": cmd_say,
         "mcp": cmd_mcp,
+        "mcp-http": cmd_mcp_http,
         "install-plugin": cmd_install_plugin,
         "install-mcp": cmd_install_mcp,
         "demo": cmd_demo,

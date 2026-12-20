@@ -72,12 +72,18 @@ cd VoicePilot
 
 ---
 
-## 把当前 Antigravity 窗口变成你的“主力语音总控台”
+## 把 Antigravity 或 ChatGPT 变成“跨平台主力语音总控台”
 
-一键安装内置的 Antigravity 插件包（同时包含 `voicepilot-mcp` 服务与 `voicepilot` 调度技能，无需重启即可被发现）：
+执行一行命令，自动将 VoicePilot（MCP 服务 + 总控调度 Skill）同时注册到 **Antigravity**、**ChatGPT / Codex（`codex mcp` + `~/.codex/skills`）** 与 **Claude Code**——让你无论在 Antigravity 还是在 ChatGPT/Codex 会话里，都能反向指挥其他所有平台：
 
 ```bash
 ./voicepilot install-plugin
+```
+
+如果你使用 **ChatGPT 网页版 / 桌面端自定义 MCP Connector**，还可以直接启动内置的 **Streamable HTTP** MCP 服务端：
+
+```bash
+./voicepilot mcp-http --port 8765
 ```
 
 或者单独注册 MCP Server：

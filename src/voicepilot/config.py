@@ -370,6 +370,7 @@ def _diagnose_chatgpt() -> ProviderHealth:
         try:
             proc = subprocess.run(
                 [codex_bin, "login", "status"],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=3,

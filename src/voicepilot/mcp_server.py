@@ -870,5 +870,85 @@ def run_mcp_server(
         orchestrator.shutdown(wait=False)
 
 
+def run_mcp_http_server(
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    db_path: Optional[str] = None,
+    config_path: Optional[str] = None,
+) -> None:
+    """Launch VoicePilot as a Streamable HTTP MCP Server (`/mcp`) for ChatGPT Connectors & Web clients."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    settings: VoicePilotSettings = load_config(config_path)
+    if db_path:
+        settings.db_path = db_path
+    settings.auto_speak = False
+
+    store = StateStore(db_path=settings.db_path)
+    if settings.sessions:
+        sync_config_sessions(settings, store)
+    voice = VoiceEngine(
+        tts_engine=settings.tts_engine,
+        rate=settings.tts_rate,
+        voice=settings.tts_voice,
+        stt_engine=settings.stt_engine,
+        dry_run=False,
+    )
+    orchestrator = VoicePilotOrchestrator(store=store, settings=settings, voice=voice)
+    try:
+        orchestrator.sync_sessions()
+    except Exception:
+        pass
+    mcp = MCPServer(orchestrator)
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path.rstrip("/") in {"", "/health", "/mcp"}:
+                body = json.dumps({"ok": True, "server": "voicepilot-mcp", "transport": "streamable-http"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_error(404)
+
+        def do_POST(self) -> None:
+            if self.path.rstrip("/") not in {"", "/mcp"}:
+                self.send_error(404)
+                return
+            length = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(length)
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+            except ValueError as exc:
+                resp_obj: Any = mcp._error(None, -32700, f"Parse error: {exc}")
+            else:
+                resp_obj = mcp.handle_message(payload)
+            if resp_obj is None:
+                self.send_response(202)
+                self.end_headers()
+                return
+            encoded = json.dumps(resp_obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+    httpd = ThreadingHTTPServer((host, port), _Handler)
+    print(f"🌐 VoicePilot Streamable HTTP MCP Server listening on http://{host}:{port}/mcp")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+        orchestrator.shutdown(wait=False)
+
+
 if __name__ == "__main__":
     run_mcp_server()

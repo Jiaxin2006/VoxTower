@@ -204,6 +204,8 @@ class ChatGPTAdapter(BaseAgentAdapter):
                 "--json",
                 "--skip-git-repo-check",
             ]
+            if session.mode in {"auto", "accept-edits"}:
+                cmd.append("--full-auto")
             if session.model:
                 cmd.extend(["-m", session.model])
             cmd.extend(["-c", f'model_reasoning_effort="{mapped_effort}"'])
@@ -218,6 +220,8 @@ class ChatGPTAdapter(BaseAgentAdapter):
             "-C",
             str(resolved_cwd),
         ]
+        if session.mode in {"auto", "accept-edits"}:
+            cmd.append("--full-auto")
         if session.model:
             cmd.extend(["-m", session.model])
         cmd.extend(["-c", f'model_reasoning_effort="{mapped_effort}"'])
@@ -296,6 +300,7 @@ class ChatGPTAdapter(BaseAgentAdapter):
             proc = subprocess.run(
                 cmd,
                 cwd=str(cwd),
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=timeout_sec,

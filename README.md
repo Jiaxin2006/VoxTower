@@ -72,12 +72,18 @@ cd VoicePilot
 
 ---
 
-## Turn Your Antigravity Window into the Master Console
+## Turn Antigravity, ChatGPT/Codex, or Claude into the Master Console
 
-Install the bundled Antigravity plugin (includes both the `voicepilot-mcp` server and the `voicepilot` orchestration skill):
+Run one command to install VoicePilot (MCP server + orchestration skill) across **Antigravity**, **ChatGPT / Codex (`codex mcp` + `~/.codex/skills`)**, and **Claude Code** simultaneously—so **any** platform can act as the commander over the others:
 
 ```bash
 ./voicepilot install-plugin
+```
+
+For **ChatGPT Web / Desktop App Custom MCP Connectors**, VoicePilot also includes a zero-dependency **Streamable HTTP** MCP endpoint:
+
+```bash
+./voicepilot mcp-http --port 8765
 ```
 
 Or register the standalone stdio MCP server directly:
