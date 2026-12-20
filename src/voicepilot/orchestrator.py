@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections import deque
 import concurrent.futures
+from dataclasses import replace
 from itertools import count
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 import json
 import os
@@ -15,9 +17,10 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
-from voicepilot.adapters import get_adapter
+from voicepilot.adapters import BaseAgentAdapter, detect_approval_needed, get_adapter
 from voicepilot.config import (
     VoicePilotSettings,
+    current_policy,
     load_config,
     sync_config_sessions,
 )
@@ -37,8 +40,29 @@ from voicepilot.models import (
     SessionConfig,
     SessionStatus,
 )
+from voicepilot.ratelimit import ProviderLimiter
 from voicepilot.store import StateStore
 from voicepilot.voice import VoiceEngine
+
+
+_FALLBACK_PROMPT = (
+    "上一轮操作被权限策略拦截。保留所有沙箱和审批限制，不得提权、绕过限制、"
+    "调用 Bash 或其他外部命令，也不要重试被拒绝的操作。"
+    "请继续原任务，仅使用已有授权且无需高危权限的内置只读、文件写入或联网检索工具。"
+    "仅在原任务明确授权时写文件，不得外传私有数据。"
+    "返回可完成的分析和未完成项，将需要人工执行的命令单独列成清单，切勿执行。"
+)
+
+
+def _mark_approval(result: AdapterResult) -> bool:
+    parsed = result.metadata.get("parsed")
+    denied = bool(
+        result.metadata.get("denied_actions")
+        or (isinstance(parsed, dict) and parsed.get("denied_actions"))
+    )
+    if denied or (result.ok and detect_approval_needed(result.raw_text)):
+        result.requires_approval = True
+    return denied
 
 
 _PROVIDER_SPOKEN_LABELS: Dict[Provider, str] = {
@@ -148,11 +172,16 @@ class VoicePilotOrchestrator:
         self._futures: Dict[str, Future[InboxItem]] = {}
         self._all_futures: List[Future[InboxItem]] = []
         self._futures_lock = threading.Lock()
-        self._queues: Dict[str, deque[Tuple[Future[InboxItem], str, int]]] = {}
+        self._queues: Dict[str, deque[Tuple[Future[InboxItem], str, int, float]]] = {}
+        self._paused: set[str] = set()
+        self._closing = False
         self._completion_order = threading.Condition()
         self._tickets = count()
         self._next_commit = 0
         self._callbacks: List[Callable[[InboxItem], None]] = []
+
+        # Auto-recover any dead in-flight worker jobs so no messages are ever silently lost.
+        self.store.recover_dead_inflight_jobs()
 
     def add_inbox_listener(self, callback: Callable[[InboxItem], None]) -> None:
         """Register a listener invoked whenever a background worker pushes an InboxItem."""
@@ -161,6 +190,12 @@ class VoicePilotOrchestrator:
     def shutdown(self, wait: bool = True) -> None:
         """Cleanly shut down background worker threads and stop active TTS."""
         self.voice.stop_speaking()
+        with self._futures_lock:
+            self._closing = True
+            pending = [f for name in self._paused for f, *_ in self._queues.pop(name)]
+            self._paused.clear()
+        for future in pending:
+            future.cancel()
         self._executor.shutdown(wait=wait)
 
     # ------------------------------------------------------------------
@@ -351,7 +386,7 @@ class VoicePilotOrchestrator:
         session_name: str,
         prompt: str,
         wait: bool = False,
-        timeout_sec: int = 600,
+        timeout_sec: int = 0,
     ) -> Union[Future[InboxItem], InboxItem]:
         """Dispatch a prompt to a target project session and push completion into FIFO inbox."""
         session = self._require_session(session_name)
@@ -360,19 +395,28 @@ class VoicePilotOrchestrator:
             raise ValueError("Dispatch prompt cannot be empty.")
 
         canonical_name = session.name
+        queued_at = time.time()
         future: Future[InboxItem] = Future()
         with self._futures_lock:
             # One drain worker per active session. Backlogs consume no extra workers.
-            if canonical_name not in self._queues:
+            if self._closing:
+                raise RuntimeError("Dispatcher is shutting down")
+            if canonical_name in self._paused:
+                # The next explicit message answers the approval before older work resumes.
                 self._executor.submit(self._drain_session, canonical_name)
-                self._queues[canonical_name] = deque()
-            self._queues[canonical_name].append((future, clean_prompt, timeout_sec))
+                self._paused.remove(canonical_name)
+                self._queues[canonical_name].appendleft((future, clean_prompt, timeout_sec, queued_at))
+            else:
+                if canonical_name not in self._queues:
+                    self._executor.submit(self._drain_session, canonical_name)
+                    self._queues[canonical_name] = deque()
+                self._queues[canonical_name].append((future, clean_prompt, timeout_sec, queued_at))
             self._futures[canonical_name] = future
             self._all_futures = [f for f in self._all_futures if not f.done()]
             self._all_futures.append(future)
 
         if wait:
-            return future.result(timeout=timeout_sec + 30)
+            return future.result(timeout=(timeout_sec + 30) if timeout_sec > 0 else None)
         return future
 
     def _drain_session(self, name: str) -> None:
@@ -381,21 +425,67 @@ class VoicePilotOrchestrator:
                 if not self._queues[name]:
                     del self._queues[name]
                     return
-                future, prompt, timeout = self._queues[name].popleft()
+                future, prompt, timeout, queued_at = self._queues[name].popleft()
             if not future.set_running_or_notify_cancel():
                 continue
             try:
-                item = self._run_turn(name, prompt, timeout)
+                item = self._run_turn(name, prompt, timeout, queued_at)
             except Exception as exc:
                 future.set_exception(exc)
             else:
                 future.set_result(item)
+                if item.event_type == EventType.APPROVAL_NEEDED:
+                    return
+
+    def _retry_restricted(
+        self,
+        adapter: BaseAgentAdapter,
+        session: SessionConfig,
+        prompt: str,
+        history: List[Dict[str, Any]],
+        res: AdapterResult,
+        remaining: int,
+        on_progress: Optional[Callable[[str], None]] = None,
+        on_heartbeat: Optional[Callable[[], None]] = None,
+    ) -> AdapterResult:
+        """Keep both turns in history but publish only the final outcome."""
+        resume_id = res.external_session_id or session.external_session_id
+        retry = replace(session, external_session_id=resume_id)
+        if res.metadata.get("backend") == "agy_cli":
+            # Do not switch to Gemini REST if the original CLI becomes unavailable.
+            retry.extra = {**session.extra, "backend": "agy_cli_only"}
+            if res.metadata.get("cli_resume_id"):
+                retry.extra["cli_resumable"] = True
+        previous = res.raw_text or res.error or res.spoken_summary
+        followup = _FALLBACK_PROMPT
+        if not resume_id:
+            followup = f"原任务：{prompt}\n\n{_FALLBACK_PROMPT}"
+        self.store.record_turn(session.name, "assistant", previous)
+        self.store.record_turn(session.name, "user", followup)
+        context = history + [
+            {"role": "user", "content": prompt},
+            {"role": "assistant", "content": previous},
+        ]
+        try:
+            res = adapter.send(
+                retry,
+                followup,
+                history=context,
+                timeout_sec=remaining,
+                on_progress=on_progress,
+                on_heartbeat=on_heartbeat,
+            )
+        except Exception as exc:
+            res = AdapterResult(False, str(exc), f"降级重试失败：{exc}", error=str(exc))
+        res.external_session_id = res.external_session_id or resume_id
+        return res
 
     def _run_turn(
         self,
         session_name: str,
         prompt: str,
         timeout_sec: int,
+        queued_at: float,
     ) -> InboxItem:
         session = self.store.get_session(session_name)
         if session is None:
@@ -406,14 +496,50 @@ class VoicePilotOrchestrator:
                                effort=session.effort.value)
         self.store.update_session_runtime(session_name, status=SessionStatus.RUNNING, clear_error=True)
 
+        # Persist durable in-flight job BEFORE starting the worker/subprocess.
+        inflight = self.store.create_inflight_job(
+            session_name=session.name,
+            prompt=prompt,
+            worker_pid=os.getpid(),
+        )
+
+        def _on_progress(partial: str) -> None:
+            self.store.update_inflight_heartbeat(inflight.job_id, partial_output=partial)
+
+        def _on_heartbeat() -> None:
+            self.store.update_inflight_heartbeat(inflight.job_id)
+
         try:
+            started = time.monotonic()
             adapter = get_adapter(session.provider)
+            if session.provider != Provider.MOCK:
+                adapter.limiter = ProviderLimiter(
+                    session.provider, self.settings.rate_limits[session.provider], queued_at
+                )
+                if self.settings.use_api_key:
+                    session = replace(session, extra={**session.extra, "use_api_key": True})
             res = adapter.send(
                 session,
                 prompt,
                 history=history,
                 timeout_sec=timeout_sec,
+                on_progress=_on_progress,
+                on_heartbeat=_on_heartbeat,
             )
+            if _mark_approval(res) and current_policy(self.settings) == "auto_fallback":
+                remaining = (timeout_sec - int(time.monotonic() - started)) if timeout_sec > 0 else 0
+                if timeout_sec <= 0 or remaining > 0:
+                    res = self._retry_restricted(
+                        adapter,
+                        session,
+                        prompt,
+                        history,
+                        res,
+                        remaining,
+                        on_progress=_on_progress,
+                        on_heartbeat=_on_heartbeat,
+                    )
+                    _mark_approval(res)
         except Exception as exc:
             res = AdapterResult(
                 ok=False,
@@ -430,11 +556,21 @@ class VoicePilotOrchestrator:
         with self._completion_order:
             self._completion_order.wait_for(lambda: ticket == self._next_commit)
         try:
-            item = self.store.complete_turn(session, res)
+            item = self.store.complete_turn(session, res, job_id=inflight.job_id)
         finally:
             with self._completion_order:
                 self._next_commit += 1
                 self._completion_order.notify_all()
+
+        if item.event_type == EventType.APPROVAL_NEEDED:
+            with self._futures_lock:
+                pending = []
+                if self._closing:
+                    pending = self._queues.pop(session_name)
+                else:
+                    self._paused.add(session_name)
+            for queued, *_ in pending:
+                queued.cancel()
 
         for cb in list(self._callbacks):
             try:
@@ -457,6 +593,8 @@ class VoicePilotOrchestrator:
 
     def format_inbox_announcement(self, item: InboxItem, remaining: int) -> str:
         """Format an ear-friendly Chinese spoken broadcast for an InboxItem."""
+        if self.settings.pop_format == "raw":
+            return item.raw_output
         provider_label = _PROVIDER_SPOKEN_LABELS.get(item.provider, item.provider.value)
 
         meta_bits: List[str] = []
@@ -1138,8 +1276,8 @@ class VoicePilotOrchestrator:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=6.0) as resp:
-                body = json.loads(resp.read().decode("utf-8"))
+            limiter = ProviderLimiter(Provider.CHATGPT, self.settings.rate_limits[Provider.CHATGPT])
+            body = limiter.request_json(req, timeout=6.0)
             content = body["choices"][0]["message"]["content"]
             parsed = json.loads(content)
             action = ActionType(parsed["action"])

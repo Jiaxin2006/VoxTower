@@ -1,0 +1,28 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Jiaxin2006/voxtower",
+  "title": "VoxTower",
+  "description": "Voice control multiple coding agents with a strict FIFO voice queue (Antigravity, Codex, Claude).",
+  "version": "0.1.0",
+  "repository": {
+    "url": "https://github.com/Jiaxin2006/VoxTower",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "voxtower",
+      "version": "0.1.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ]
+    }
+  ]
+}

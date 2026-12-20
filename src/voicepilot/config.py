@@ -5,13 +5,16 @@ from __future__ import annotations
 import ast
 import json
 import os
+import re
 import shutil
+import tempfile
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from voicepilot.models import EffortLevel, Provider, ProviderHealth, SessionConfig
+from voicepilot.ratelimit import AdmissionError, DEFAULT_LIMITS, ProviderLimiter, RateLimit
 from voicepilot.store import StateStore
 
 try:
@@ -21,6 +24,9 @@ except ImportError:  # pragma: no cover - Python 3.10 fallback
         import tomli as _toml_mod  # type: ignore[no-redef]
     except ImportError:
         _toml_mod = None  # type: ignore[assignment]
+
+
+PERMISSION_POLICIES = ("manual", "auto_fallback")
 
 
 @dataclass
@@ -37,6 +43,11 @@ class VoicePilotSettings:
     auto_speak: bool = True
     db_path: Optional[str] = None
     sessions: List[SessionConfig] = field(default_factory=list)
+    permission_policy: str = "manual"
+    pop_format: str = "summary"
+    use_api_key: bool = False
+    rate_limits: Dict[Provider, RateLimit] = field(default_factory=lambda: DEFAULT_LIMITS.copy())
+    policy_path: Optional[Path] = field(default=None, repr=False, compare=False)
 
 
 # ----------------------------------------------------------------------
@@ -211,6 +222,11 @@ def _parse_session_entry(
     known_keys = {"provider", "agent", "project_dir", "path", "model", "effort", "mode"}
     extra = {k: v for k, v in raw.items() if k not in known_keys}
 
+    if "use_api_key" in raw and type(raw["use_api_key"]) is not bool:
+        raise ValueError(f"{name}.use_api_key must be a boolean")
+    # Clear an earlier project opt-in on re-sync if the option was removed.
+    extra["use_api_key"] = raw.get("use_api_key", False)
+
     if provider == Provider.CHATGPT:
         extra["codex_trust"] = raw.get("codex_trust") is True
 
@@ -225,14 +241,81 @@ def _parse_session_entry(
     )
 
 
+def _policy_path(path: Optional[Union[str, Path]]) -> Path:
+    target = path or _resolve_config_path() or os.getenv("VOICEPILOT_CONFIG") or Path.home() / ".voicepilot/config.toml"
+    return Path(target).expanduser().resolve()
+
+
+def _policy_table(data: Dict[str, Any]) -> Dict[str, Any]:
+    for name in ("voicepilot", "voice"):
+        table = data.get(name)
+        if isinstance(table, dict) and "permission_policy" in table:
+            return table
+    return data
+
+
+def _read_policy(data: Dict[str, Any]) -> str:
+    value = _policy_table(data).get("permission_policy", "manual")
+    if value not in PERMISSION_POLICIES:
+        raise ValueError("permission_policy must be manual or auto_fallback")
+    return value
+
+
+def current_policy(settings: VoicePilotSettings) -> str:
+    """Refresh on denial so a running console or MCP server sees CLI changes."""
+    if settings.policy_path is None:
+        return settings.permission_policy
+    try:
+        return _read_policy(_parse_toml_bytes(settings.policy_path.read_bytes()))
+    except (OSError, ValueError):
+        return "manual"
+
+
+def save_permission_policy(policy: str, path: Optional[Union[str, Path]] = None) -> None:
+    """Edit only the effective scalar, verifying the entire TOML before replacement."""
+    if policy not in PERMISSION_POLICIES:
+        raise ValueError("permission_policy must be manual or auto_fallback")
+    target = _policy_path(path)
+    original = target.read_bytes() if target.exists() else b""
+    data = _parse_toml_bytes(original)
+    table = _policy_table(data)
+    lines = original.decode().splitlines(keepends=True)
+    assignment = f'permission_policy = "{policy}"'
+    section = data
+    for i, line in enumerate(lines):
+        header = re.match(r"^\s*\[([^]]+)\]", line)
+        if header:
+            section = data.get(header[1].strip().strip("\"'"))
+        if section is table and re.match(r"^\s*permission_policy\s*=", line):
+            start = line.index("=") + 1
+            end = len(line) - len(line.lstrip()) + len(_strip_inline_comment(line))
+            lines[i] = line[:start] + f' "{policy}"' + line[end:]
+            break
+    else:
+        lines.insert(0, assignment + "\n")
+    table["permission_policy"] = policy
+    updated = "".join(lines).encode()
+    if _parse_toml_bytes(updated) != data:
+        raise ValueError("Cannot safely edit permission_policy in this TOML file")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as out:
+        temp = Path(out.name)
+        try:
+            out.write(updated)
+            out.close()
+            temp.replace(target)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
 def load_config(path: Optional[Union[str, Path]] = None) -> VoicePilotSettings:
     """Load VoicePilotSettings from TOML, or return defaults if no config exists."""
-    resolved = _resolve_config_path(path)
-    if resolved is None:
-        return VoicePilotSettings()
+    resolved = _policy_path(path)
+    if not resolved.is_file():
+        return VoicePilotSettings(policy_path=resolved)
 
     data = _parse_toml_bytes(resolved.read_bytes())
-    settings = VoicePilotSettings()
+    settings = VoicePilotSettings(permission_policy=_read_policy(data), policy_path=resolved)
 
     # Merge top-level scalar settings, optional [voice] table, and [voicepilot] table
     merged_core: Dict[str, Any] = {}
@@ -243,6 +326,25 @@ def load_config(path: Optional[Union[str, Path]] = None) -> VoicePilotSettings:
         merged_core.update(data["voice"])
     if isinstance(data.get("voicepilot"), dict):
         merged_core.update(data["voicepilot"])
+
+    settings.pop_format = merged_core.get("pop_format", "summary")
+    if settings.pop_format not in ("raw", "summary"):
+        raise ValueError("pop_format must be raw or summary")
+    settings.use_api_key = merged_core.get("use_api_key", False)
+    if type(settings.use_api_key) is not bool:
+        raise ValueError("use_api_key must be a boolean")
+    limits = data.get("rate_limits", {})
+    if not isinstance(limits, dict):
+        raise ValueError("rate_limits must be a table")
+    for name, options in limits.items():
+        provider = Provider.normalize(name)
+        if provider not in DEFAULT_LIMITS or not isinstance(options, dict):
+            raise ValueError(f"Invalid rate_limits.{name}")
+        default = DEFAULT_LIMITS[provider]
+        try:
+            settings.rate_limits[provider] = RateLimit(**{**vars(default), **options})
+        except TypeError as exc:
+            raise ValueError(f"Invalid rate_limits.{name}: {exc}") from exc
 
     raw_orch = merged_core.get("orchestrator") or merged_core.get(
         "orchestrator_provider"
@@ -363,15 +465,16 @@ def _diagnose_antigravity() -> ProviderHealth:
     )
 
 
-def _diagnose_chatgpt() -> ProviderHealth:
+def _diagnose_chatgpt(settings: VoicePilotSettings) -> ProviderHealth:
     codex_bin = shutil.which("codex") or (
         "/opt/homebrew/bin/codex" if Path("/opt/homebrew/bin/codex").exists() else None
     )
     has_codex_auth = (Path.home() / ".codex" / "auth.json").exists()
     codex_status_ok = False
-    if codex_bin and not has_codex_auth:
+    limit = settings.rate_limits[Provider.CHATGPT]
+    if codex_bin and not has_codex_auth and not (settings.use_api_key or limit.use_api_key):
         try:
-            proc = subprocess.run(
+            proc = ProviderLimiter(Provider.CHATGPT, limit).run_cli(
                 [codex_bin, "login", "status"],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
@@ -381,7 +484,7 @@ def _diagnose_chatgpt() -> ProviderHealth:
             combined = f"{proc.stdout}\n{proc.stderr}".lower()
             if proc.returncode == 0 and "logged in" in combined and "not logged in" not in combined:
                 codex_status_ok = True
-        except (subprocess.SubprocessError, OSError):
+        except (AdmissionError, subprocess.SubprocessError, OSError):
             codex_status_ok = False
     has_api_key = bool(os.environ.get("OPENAI_API_KEY"))
     has_app = Path("/Applications/ChatGPT.app").exists()
@@ -445,14 +548,15 @@ def _diagnose_chatgpt() -> ProviderHealth:
     )
 
 
-def _diagnose_claude() -> ProviderHealth:
+def _diagnose_claude(settings: VoicePilotSettings) -> ProviderHealth:
     claude_bin = shutil.which("claude")
     has_api_key = bool(os.environ.get("ANTHROPIC_API_KEY"))
     cli_logged_in = False
 
-    if claude_bin:
+    limit = settings.rate_limits[Provider.CLAUDE]
+    if claude_bin and not (settings.use_api_key or limit.use_api_key):
         try:
-            proc = subprocess.run(
+            proc = ProviderLimiter(Provider.CLAUDE, limit).run_cli(
                 [claude_bin, "auth", "status"],
                 capture_output=True,
                 text=True,
@@ -463,7 +567,7 @@ def _diagnose_claude() -> ProviderHealth:
                 parsed = json.loads(output)
                 if isinstance(parsed, dict):
                     cli_logged_in = bool(parsed.get("loggedIn"))
-        except (subprocess.SubprocessError, OSError, ValueError):
+        except (AdmissionError, subprocess.SubprocessError, OSError, ValueError):
             cli_logged_in = False
 
     installed = bool(claude_bin or has_api_key)
@@ -501,10 +605,11 @@ def _diagnose_claude() -> ProviderHealth:
     )
 
 
-def diagnose_providers() -> List[ProviderHealth]:
+def diagnose_providers(settings: Optional[VoicePilotSettings] = None) -> List[ProviderHealth]:
     """Check local availability and auth status for Antigravity, ChatGPT, and Claude."""
+    settings = settings or load_config()
     return [
         _diagnose_antigravity(),
-        _diagnose_chatgpt(),
-        _diagnose_claude(),
+        _diagnose_chatgpt(settings),
+        _diagnose_claude(settings),
     ]

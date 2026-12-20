@@ -7,6 +7,16 @@
 # ============================================================================
 
 [voicepilot]
+# manual 等待人工审查。auto_fallback 仅在 denied_actions 非空时追加一次受限提示。
+# Switch with voicepilot policy manual|auto_fallback|status
+permission_policy = "manual"
+
+# next / pop 默认摘要，可改为 "raw" 输出完整原文。单次用 voicepilot next --raw
+pop_format = "summary"
+# 全局强制 REST。也可仅在单个 [rate_limits.*] 或 [projects.*] 表中开启。
+# API keys come from environment variables only. Never put secrets here.
+use_api_key = false
+
 # ----------------------------------------------------------------------------
 # 1. 中枢调度大脑 / Orchestrator Brain
 # ----------------------------------------------------------------------------
@@ -57,6 +67,27 @@ auto_speak = true
 # SQLite state store & strict FIFO inbox database path
 # db_path = "~/.voicepilot/state.db"
 
+
+# ============================================================================
+# 同用户所有 VoicePilot 进程共享并发与启动间隔。建议各进程使用一致配置。
+# Shared provider limits. Serialized agy also waits after the CLI exits.
+# ============================================================================
+[rate_limits.antigravity]
+concurrency = 1
+cooldown_sec = 1.5
+max_retries = 2
+auth_cooldown_sec = 60
+# use_api_key = true  # GEMINI_API_KEY
+
+[rate_limits.chatgpt]
+concurrency = 2
+cooldown_sec = 0.8
+# use_api_key = true  # OPENAI_API_KEY
+
+[rate_limits.claude]
+concurrency = 2
+cooldown_sec = 0.8
+# use_api_key = true  # ANTHROPIC_API_KEY
 
 # ============================================================================
 # 3. 托管项目会话列表 / Managed Project Sessions

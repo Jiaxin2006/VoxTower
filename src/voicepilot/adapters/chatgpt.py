@@ -8,13 +8,12 @@ from pathlib import Path
 import shutil
 import subprocess
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 import urllib.error
 import urllib.request
-import uuid
 
 from voicepilot.adapters.base import (
-    BaseAgentAdapter,
+    LimitedAdapter,
     condense_for_speech,
     detect_approval_needed,
 )
@@ -76,16 +75,16 @@ def _extract_codex_item_text(obj: Dict[str, Any]) -> str:
 
     direct_text = obj.get("text")
     if isinstance(direct_text, str) and direct_text.strip():
-        return direct_text.strip()
+        return direct_text
 
     content = obj.get("content")
     if isinstance(content, str) and content.strip():
-        return content.strip()
+        return content
     if isinstance(content, list):
         pieces: List[str] = []
         for part in content:
             if isinstance(part, str) and part.strip():
-                pieces.append(part.strip())
+                pieces.append(part)
             elif isinstance(part, dict):
                 part_type = part.get("type")
                 if part_type in (None, "output_text", "text", "markdown"):
@@ -97,7 +96,7 @@ def _extract_codex_item_text(obj: Dict[str, Any]) -> str:
 
     msg = obj.get("message")
     if isinstance(msg, str) and msg.strip() and obj.get("type") not in {"error", "turn.failed"}:
-        return msg.strip()
+        return msg
     if isinstance(msg, dict):
         return _extract_codex_item_text(msg)
 
@@ -157,7 +156,7 @@ def parse_codex_output(
                 for key in ("result", "output_text", "response", "text"):
                     val = event.get(key)
                     if isinstance(val, str) and val.strip():
-                        messages.append(val.strip())
+                        messages.append(val)
                         break
             elif ev_type in {"error", "turn.failed"}:
                 err_obj = event.get("error")
@@ -173,7 +172,7 @@ def parse_codex_output(
     if json_count == 0:
         return stripped, thread_id, None, {"format": "plain_text"}
 
-    reply = "\n\n".join(messages).strip()
+    reply = "\n\n".join(messages)
     if not reply and plain_lines and not errors:
         reply = "\n".join(plain_lines).strip()
     err_str = "; ".join(errors).strip() if errors and not reply else None
@@ -232,7 +231,7 @@ def _resolve_codex_model_slug(requested: Optional[str]) -> Tuple[Optional[str], 
     return req_clean, req_clean
 
 
-class ChatGPTAdapter(BaseAgentAdapter):
+class ChatGPTAdapter(LimitedAdapter):
     """Adapter for ChatGPT via official OpenAI `codex` CLI or OpenAI REST API."""
 
     provider = Provider.CHATGPT
@@ -282,12 +281,14 @@ class ChatGPTAdapter(BaseAgentAdapter):
         cmd.extend(["--", prompt])
         return cmd
 
-    def send(
+    def _send(
         self,
         session: SessionConfig,
         prompt: str,
         history: Optional[List[Dict[str, Any]]] = None,
-        timeout_sec: int = 600,
+        timeout_sec: int = 0,
+        on_progress: Optional[Callable[[str], None]] = None,
+        on_heartbeat: Optional[Callable[[], None]] = None,
     ) -> AdapterResult:
         start_ts = time.monotonic()
         cwd = Path(session.project_dir).expanduser()
@@ -304,7 +305,7 @@ class ChatGPTAdapter(BaseAgentAdapter):
             )
 
         requested_backend = str(session.extra.get("backend", "auto")).strip().lower()
-        codex_bin = find_codex_binary()
+        codex_bin = None if requested_backend in {"api", "rest", "openai"} else find_codex_binary()
         api_key = os.environ.get("OPENAI_API_KEY", "").strip()
 
         if requested_backend == "codex":
@@ -314,7 +315,10 @@ class ChatGPTAdapter(BaseAgentAdapter):
                     start_ts,
                     reason="Requested backend 'codex', but `codex` CLI is not installed.",
                 )
-            return self._send_codex_cli(codex_bin, session, prompt, cwd, history, timeout_sec, api_key, start_ts)
+            return self._send_codex_cli(
+                codex_bin, session, prompt, cwd, history, timeout_sec, api_key, start_ts,
+                on_progress=on_progress, on_heartbeat=on_heartbeat,
+            )
 
         if requested_backend in {"api", "openai", "rest"}:
             if not api_key:
@@ -327,7 +331,10 @@ class ChatGPTAdapter(BaseAgentAdapter):
 
         # Auto selection: Priority 1 -> `codex` CLI, Priority 2 -> `OPENAI_API_KEY` REST API
         if codex_bin:
-            return self._send_codex_cli(codex_bin, session, prompt, cwd, history, timeout_sec, api_key, start_ts)
+            return self._send_codex_cli(
+                codex_bin, session, prompt, cwd, history, timeout_sec, api_key, start_ts,
+                on_progress=on_progress, on_heartbeat=on_heartbeat,
+            )
         if api_key:
             return self._send_openai_rest(session, prompt, cwd, history, timeout_sec, api_key, start_ts)
 
@@ -347,19 +354,23 @@ class ChatGPTAdapter(BaseAgentAdapter):
         timeout_sec: int,
         api_key: str,
         start_ts: float,
+        on_progress: Optional[Callable[[str], None]] = None,
+        on_heartbeat: Optional[Callable[[], None]] = None,
     ) -> AdapterResult:
         resolved_model, display_model = _resolve_codex_model_slug(session.model)
         eff_session = SessionConfig(**{**session.__dict__, "model": resolved_model})
         cmd = self.build_command(codex_bin, eff_session, prompt, cwd=cwd)
         mapped_effort = map_codex_effort(session.effort)
         try:
-            proc = subprocess.run(
+            proc = self.limiter.run_cli(
                 cmd,
                 cwd=str(cwd),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=timeout_sec,
+                on_progress=on_progress,
+                on_heartbeat=on_heartbeat,
             )
         except subprocess.TimeoutExpired:
             return AdapterResult(
@@ -395,13 +406,12 @@ class ChatGPTAdapter(BaseAgentAdapter):
         combined_err = f"{parsed_err or ''}\n{proc.stderr or ''}\n{proc.stdout or ''}".strip()
 
         if proc.returncode != 0 or (parsed_err and not reply_text):
-            lowered = combined_err.lower()
-            is_auth_issue = any(
-                kw in lowered
-                for kw in ("login", "not logged in", "unauthorized", "401", "api key", "authentication")
+            err_only_low = f"{parsed_err or ''}\n{proc.stderr or ''}".lower()
+            is_quota_issue = "usage limit" in err_only_low or "quota" in err_only_low
+            is_auth_issue = (not is_quota_issue) and any(
+                kw in err_only_low
+                for kw in ("not logged in", "codex login", "unauthorized", "http 401", "status: 401", "authentication failed")
             )
-            if not proc.returncode and is_auth_issue and api_key:
-                return self._send_openai_rest(session, prompt, cwd, history, timeout_sec, api_key, start_ts)
             if is_auth_issue:
                 return self._build_unconfigured_guidance(
                     session,
@@ -497,10 +507,11 @@ class ChatGPTAdapter(BaseAgentAdapter):
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=min(timeout_sec, 300)) as resp:
-                body = json.loads(resp.read().decode("utf-8", errors="replace"))
+            http_timeout = min(timeout_sec, 300) if timeout_sec > 0 else 300
+            body = self.limiter.request_json(req, timeout=http_timeout)
         except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")
+            with exc:
+                err_body = exc.read().decode("utf-8", errors="replace")
             return AdapterResult(
                 ok=False,
                 raw_text=err_body,
@@ -530,15 +541,14 @@ class ChatGPTAdapter(BaseAgentAdapter):
         if choices and isinstance(choices[0], dict):
             msg = choices[0].get("message") or {}
             if isinstance(msg, dict) and isinstance(msg.get("content"), str):
-                raw_text = msg["content"].strip()
+                raw_text = msg["content"]
 
         raw_text = raw_text or "任务已完成。"
-        ext_id = session.external_session_id or f"openai-api-{uuid.uuid4().hex[:12]}"
         return AdapterResult(
             ok=True,
             raw_text=raw_text,
             spoken_summary=condense_for_speech(raw_text) or "任务已完成。",
-            external_session_id=ext_id,
+            external_session_id=session.external_session_id,
             requires_approval=detect_approval_needed(raw_text),
             model_used=body.get("model") or model_name,
             effort_used=effort_used,

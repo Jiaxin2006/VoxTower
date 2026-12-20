@@ -223,3 +223,20 @@ class ProviderHealth:
         data = asdict(self)
         data["provider"] = self.provider.value
         return data
+
+
+@dataclass
+class InflightJob:
+    """Persistent record of an in-flight worker task for crash recovery and progress checks."""
+
+    job_id: str
+    session_name: str
+    prompt: str
+    worker_pid: int
+    started_at: str
+    heartbeat_at: str
+    partial_output: str = ""
+    status: str = "running"
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)

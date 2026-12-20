@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from dataclasses import replace
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from voicepilot.models import AdapterResult, Provider, SessionConfig
+from voicepilot.ratelimit import AdmissionError, ProviderLimiter
 
 _FENCED_CODE_RE = re.compile(r"```[\s\S]*?```", re.MULTILINE)
 _UNCLOSED_FENCE_RE = re.compile(r"```[\s\S]*$", re.MULTILINE)
@@ -32,6 +34,9 @@ _APPROVAL_PHRASES_ZH = (
     "需要确认",
     "请批准",
     "需要审批",
+    "权限待确认",
+    "等待授权",
+    "需要授权",
     "允许我",
     "可以吗",
     "好吗",
@@ -176,7 +181,51 @@ class BaseAgentAdapter(ABC):
         session: SessionConfig,
         prompt: str,
         history: Optional[List[Dict[str, Any]]] = None,
-        timeout_sec: int = 600,
+        timeout_sec: int = 0,
+        on_progress: Optional[Callable[[str], None]] = None,
+        on_heartbeat: Optional[Callable[[], None]] = None,
     ) -> AdapterResult:
         """Execute a single prompt turn against the target project session."""
+        raise NotImplementedError
+
+
+class LimitedAdapter(BaseAgentAdapter):
+    """Use the same transport safeguards for direct calls and orchestrated turns."""
+
+    def __init__(self) -> None:
+        self.limiter = ProviderLimiter(self.provider)
+
+    def send(
+        self,
+        session: SessionConfig,
+        prompt: str,
+        history: Optional[List[Dict[str, Any]]] = None,
+        timeout_sec: int = 0,
+        on_progress: Optional[Callable[[str], None]] = None,
+        on_heartbeat: Optional[Callable[[], None]] = None,
+    ) -> AdapterResult:
+        if self.limiter.limit.use_api_key or session.extra.get("use_api_key") is True:
+            session = replace(session, extra={**session.extra, "backend": "api"})
+        try:
+            return self._send(
+                session,
+                prompt,
+                history,
+                timeout_sec,
+                on_progress=on_progress,
+                on_heartbeat=on_heartbeat,
+            )
+        except AdmissionError as exc:
+            return AdapterResult(False, str(exc), str(exc), session.external_session_id, error=str(exc))
+
+    @abstractmethod
+    def _send(
+        self,
+        session: SessionConfig,
+        prompt: str,
+        history: Optional[List[Dict[str, Any]]],
+        timeout_sec: int,
+        on_progress: Optional[Callable[[str], None]] = None,
+        on_heartbeat: Optional[Callable[[], None]] = None,
+    ) -> AdapterResult:
         raise NotImplementedError

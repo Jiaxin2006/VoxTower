@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from voicepilot.adapters.base import BaseAgentAdapter, condense_for_speech
 from voicepilot.models import AdapterResult, Provider, SessionConfig
@@ -22,12 +22,20 @@ class MockAdapter(BaseAgentAdapter):
         session: SessionConfig,
         prompt: str,
         history: Optional[List[Dict[str, Any]]] = None,
-        timeout_sec: int = 600,
+        timeout_sec: int = 0,
+        on_progress: Optional[Callable[[str], None]] = None,
+        on_heartbeat: Optional[Callable[[], None]] = None,
     ) -> AdapterResult:
         start_ts = time.monotonic()
         delay_sec = max(0.0, float(session.extra.get("delay_sec", 0.05)))
         if delay_sec > 0:
-            time.sleep(min(delay_sec, float(timeout_sec)))
+            sleep_dur = min(delay_sec, float(timeout_sec)) if timeout_sec > 0 else delay_sec
+            time.sleep(sleep_dur)
+        if on_heartbeat is not None:
+            try:
+                on_heartbeat()
+            except Exception:
+                pass
 
         external_session_id = session.external_session_id or f"mock-{session.name}-001"
         model_used = session.model or "mock-default"

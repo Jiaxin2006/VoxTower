@@ -207,8 +207,8 @@ MCP_TOOLS: List[Dict[str, Any]] = [
             },
             "timeout_sec": {
                 "type": "integer",
-                "description": "Per-session execution timeout in seconds (default 600).",
-                "default": 600,
+                "description": "Per-session execution timeout in seconds (default 0 = no hard kill limit while worker is alive).",
+                "default": 0,
             },
         },
     ),
@@ -351,7 +351,7 @@ class MCPServer:
     # ------------------------------------------------------------------
 
     def _tool_doctor(self, _args: Dict[str, Any]) -> Dict[str, Any]:
-        statuses = [h.to_dict() for h in diagnose_providers()]
+        statuses = [h.to_dict() for h in diagnose_providers(self.orchestrator.settings)]
         ready = [s["provider"] for s in statuses if s["authenticated"]]
         return {
             "providers": statuses,
@@ -457,7 +457,7 @@ class MCPServer:
     def _tool_dispatch(self, args: Dict[str, Any]) -> Dict[str, Any]:
         wait = bool(args.get("wait", False))
         speak = bool(args.get("speak", False))
-        timeout_sec = int(args.get("timeout_sec", 600))
+        timeout_sec = int(args.get("timeout_sec", 0))
 
         batch_targets: List[Tuple[str, str]] = []
         raw_targets = args.get("targets")
@@ -497,7 +497,7 @@ class MCPServer:
         for s_name, s_prompt, handle in launched:
             if wait:
                 item = (
-                    handle.result(timeout=timeout_sec + 30)
+                    handle.result(timeout=(timeout_sec + 30) if timeout_sec > 0 else None)
                     if isinstance(handle, Future)
                     else handle
                 )

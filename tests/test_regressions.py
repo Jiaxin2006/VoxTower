@@ -22,6 +22,9 @@ class RegressionTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        locks = patch("voicepilot.ratelimit.lock_directory", return_value=self.root / "locks")
+        locks.start()
+        self.addCleanup(locks.stop)
         self.store = StateStore(self.root / "state.db")
         self.orch = VoicePilotOrchestrator(
             self.store, VoicePilotSettings(auto_speak=False), max_workers=2
@@ -47,11 +50,11 @@ class RegressionTests(unittest.TestCase):
         entered, release, second_finished = Event(), Event(), Event()
         original = self.store.complete_turn
 
-        def delayed(session, result):
+        def delayed(session, result, **kwargs):
             if session.name == "api":
                 entered.set()
                 self.assertTrue(release.wait(5))
-            return original(session, result)
+            return original(session, result, **kwargs)
 
         def send(session, prompt, **kwargs):
             if session.name == "web":

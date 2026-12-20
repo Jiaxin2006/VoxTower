@@ -8,13 +8,13 @@ from pathlib import Path
 import shutil
 import subprocess
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 import urllib.error
 import urllib.request
 import uuid
 
 from voicepilot.adapters.base import (
-    BaseAgentAdapter,
+    LimitedAdapter,
     condense_for_speech,
     detect_approval_needed,
 )
@@ -140,18 +140,18 @@ def parse_claude_output(
 
     result_val = parsed_obj.get("result")
     if isinstance(result_val, str):
-        result_text = result_val.strip()
+        result_text = result_val
     elif isinstance(result_val, (dict, list)):
         result_text = json.dumps(result_val, ensure_ascii=False)
     else:
         # Check fallback message fields
         msg = parsed_obj.get("message") or parsed_obj.get("content") or parsed_obj.get("text") or ""
-        result_text = msg.strip() if isinstance(msg, str) else ""
+        result_text = msg if isinstance(msg, str) else ""
 
     return result_text, session_id, is_error, subtype, parsed_obj
 
 
-class ClaudeAdapter(BaseAgentAdapter):
+class ClaudeAdapter(LimitedAdapter):
     """Adapter for Claude Code (`claude` CLI) with Anthropic REST API fallback."""
 
     provider = Provider.CLAUDE
@@ -182,12 +182,14 @@ class ClaudeAdapter(BaseAgentAdapter):
         cmd.append(prompt)
         return cmd
 
-    def send(
+    def _send(
         self,
         session: SessionConfig,
         prompt: str,
         history: Optional[List[Dict[str, Any]]] = None,
-        timeout_sec: int = 600,
+        timeout_sec: int = 0,
+        on_progress: Optional[Callable[[str], None]] = None,
+        on_heartbeat: Optional[Callable[[], None]] = None,
     ) -> AdapterResult:
         start_ts = time.monotonic()
         cwd = Path(session.project_dir).expanduser()
@@ -204,7 +206,7 @@ class ClaudeAdapter(BaseAgentAdapter):
             )
 
         requested_backend = str(session.extra.get("backend", "auto")).strip().lower()
-        claude_bin = find_claude_binary()
+        claude_bin = None if requested_backend in {"api", "rest", "anthropic"} else find_claude_binary()
         api_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
 
         if requested_backend in {"api", "anthropic", "rest"}:
@@ -232,6 +234,8 @@ class ClaudeAdapter(BaseAgentAdapter):
                 api_key,
                 requested_backend,
                 start_ts,
+                on_progress=on_progress,
+                on_heartbeat=on_heartbeat,
             )
 
         if api_key:
@@ -263,6 +267,8 @@ class ClaudeAdapter(BaseAgentAdapter):
         api_key: str,
         requested_backend: str,
         start_ts: float,
+        on_progress: Optional[Callable[[str], None]] = None,
+        on_heartbeat: Optional[Callable[[], None]] = None,
     ) -> AdapterResult:
         allocated_session_id = session.external_session_id or str(uuid.uuid4())
         cmd = self.build_command(
@@ -274,13 +280,15 @@ class ClaudeAdapter(BaseAgentAdapter):
         mapped_effort = map_claude_effort(session.effort)
 
         try:
-            proc = subprocess.run(
+            proc = self.limiter.run_cli(
                 cmd,
                 cwd=str(cwd),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=timeout_sec,
+                on_progress=on_progress,
+                on_heartbeat=on_heartbeat,
             )
         except subprocess.TimeoutExpired:
             return AdapterResult(
@@ -321,8 +329,6 @@ class ClaudeAdapter(BaseAgentAdapter):
         if (is_error or proc.returncode != 0 or result_text.lower().startswith("not logged in")) and _looks_like_auth_error(
             combined_diag
         ):
-            if not proc.returncode and api_key and requested_backend == "auto":
-                return self._send_anthropic_rest(session, prompt, cwd, history, timeout_sec, api_key, start_ts)
             return AdapterResult(
                 ok=False,
                 raw_text=result_text or (proc.stderr or proc.stdout or "Claude Code not logged in").strip(),
@@ -426,10 +432,11 @@ class ClaudeAdapter(BaseAgentAdapter):
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=min(timeout_sec, 300)) as resp:
-                body = json.loads(resp.read().decode("utf-8", errors="replace"))
+            http_timeout = min(timeout_sec, 300) if timeout_sec > 0 else 300
+            body = self.limiter.request_json(req, timeout=http_timeout)
         except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")
+            with exc:
+                err_body = exc.read().decode("utf-8", errors="replace")
             return AdapterResult(
                 ok=False,
                 raw_text=err_body,
@@ -459,13 +466,12 @@ class ClaudeAdapter(BaseAgentAdapter):
             if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
                 text_blocks.append(block["text"])
 
-        raw_text = "\n".join(text_blocks).strip() or "任务已完成。"
-        ext_id = session.external_session_id or str(uuid.uuid4())
+        raw_text = "\n".join(text_blocks) or "任务已完成。"
         return AdapterResult(
             ok=True,
             raw_text=raw_text,
             spoken_summary=condense_for_speech(raw_text) or "任务已完成。",
-            external_session_id=ext_id,
+            external_session_id=session.external_session_id,
             requires_approval=detect_approval_needed(raw_text),
             model_used=body.get("model") or model_name,
             effort_used=session.effort.value,

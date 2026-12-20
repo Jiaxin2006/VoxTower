@@ -1,8 +1,8 @@
 {
   "name": "voicepilot",
-  "displayName": "VoicePilot",
+  "displayName": "VoxTower",
   "version": "0.1.0",
-  "description": "Cross-agent voice dispatcher and strict FIFO inbox queue for Antigravity, ChatGPT/Codex, and Claude Code.",
+  "description": "Voice control multiple coding agents hands-free: multi-agent voice dispatcher and strict FIFO voice queue for Antigravity, ChatGPT/Codex, and Claude Code (formerly VoicePilot).",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "同步并列出当前所有正在管理的多平台对话和收件箱队列状态",

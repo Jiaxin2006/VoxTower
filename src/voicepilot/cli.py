@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 from voicepilot import __version__
 from voicepilot.config import (
+    PERMISSION_POLICIES,
+    save_permission_policy,
     VoicePilotSettings,
     diagnose_providers,
     load_config,
@@ -19,7 +23,7 @@ from voicepilot.config import (
 )
 from voicepilot.models import EffortLevel, InboxItem, Provider, SessionConfig, SessionStatus
 from voicepilot.orchestrator import VoicePilotOrchestrator
-from voicepilot.store import StateStore
+from voicepilot.store import StateStore, is_pid_alive
 from voicepilot.voice import VoiceEngine
 
 
@@ -142,10 +146,21 @@ def render_dashboard(orch: VoicePilotOrchestrator, last_feedback: Optional[str] 
     return "\n".join(lines)
 
 
+def cmd_policy(args: argparse.Namespace) -> int:
+    try:
+        if args.policy != "status":
+            save_permission_policy(args.policy, args.config)
+        print(f"permission_policy = {load_config(args.config).permission_policy}")
+        return 0
+    except OSError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+
 def cmd_doctor(_args: argparse.Namespace) -> int:
     print(_c(f"VoicePilot v{__version__} 环境与订阅复用自检 (Doctor)", "1;36"))
     print("─" * 78)
-    for h in diagnose_providers():
+    for h in diagnose_providers(load_config(_args.config)):
         label = PROVIDER_LABELS.get(h.provider, h.provider.value)
         inst = _c("已安装", "32") if h.installed else _c("未检测到 CLI", "33")
         auth = _c(f"已就绪 ({h.auth_method})", "32") if h.authenticated else _c("未登录/未配置", "33")
@@ -211,14 +226,151 @@ def cmd_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_iso_utc(ts: str) -> Optional[datetime]:
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except ValueError:
+        return None
+
+
+def _format_duration(seconds: float) -> str:
+    secs = max(0.0, float(seconds))
+    if secs < 60:
+        return f"{secs:.1f}s"
+    total = int(secs)
+    hours, rem = divmod(total, 3600)
+    minutes, sec = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}h {minutes:02d}m {sec:02d}s"
+    return f"{minutes}m {sec:02d}s"
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    orch = _build_orchestrator(args.config, args.db, no_speak=True, auto_sync=False)
+    jobs = orch.store.list_inflight_jobs(session_name=args.session, active_only=True)
+    now = datetime.now(timezone.utc)
+
+    records: List[Dict[str, Any]] = []
+    for job in jobs:
+        started_dt = _parse_iso_utc(job.started_at)
+        hb_dt = _parse_iso_utc(job.heartbeat_at)
+        elapsed_sec = max(0.0, (now - started_dt).total_seconds()) if started_dt else 0.0
+        hb_age_sec = max(0.0, (now - hb_dt).total_seconds()) if hb_dt else 0.0
+        alive = is_pid_alive(job.worker_pid)
+        non_empty_lines = [ln for ln in (job.partial_output or "").splitlines() if ln.strip()]
+        latest_progress = "\n".join(non_empty_lines[-5:])[-400:] if non_empty_lines else ""
+        records.append(
+            {
+                "job_id": job.job_id,
+                "session_name": job.session_name,
+                "prompt": job.prompt,
+                "worker_pid": job.worker_pid,
+                "alive": alive,
+                "status": job.status,
+                "started_at": job.started_at,
+                "heartbeat_at": job.heartbeat_at,
+                "elapsed_sec": round(elapsed_sec, 2),
+                "heartbeat_age_sec": round(hb_age_sec, 2),
+                "partial_output_len": len(job.partial_output or ""),
+                "latest_progress": latest_progress,
+            }
+        )
+
+    if getattr(args, "as_json", False):
+        print(json.dumps(records, ensure_ascii=False, indent=2))
+        return 0
+
+    pending = orch.store.pending_count()
+    if not records:
+        if args.session:
+            sess = orch.store.get_session(args.session)
+            st = sess.status.value if sess else "unknown"
+            print(f"📭 会话 [{args.session}] 当前没有运行中的任务（会话状态: {st}，FIFO 待播队列: {pending} 条）。")
+        else:
+            print(f"📭 当前没有运行中的任务（FIFO 待播队列: {pending} 条）。")
+        return 0
+
+    print(_c(f"🔎 运行中任务巡检（共 {len(records)} 个，FIFO 待播队列: {pending} 条）", "1;36"))
+    print("─" * 78)
+    for rec in records:
+        alive_txt = _c("● 存活", "32") if rec["alive"] else _c("✖ 已退出", "31")
+        elapsed_txt = _format_duration(rec["elapsed_sec"])
+        hb_txt = _format_duration(rec["heartbeat_age_sec"])
+        print(
+            f"• [{_c(rec['session_name'], '1')}] job={rec['job_id'][:8]} | "
+            f"PID={rec['worker_pid']} ({alive_txt}) | 已运行: {elapsed_txt} | 最近心跳: {hb_txt}前"
+        )
+        prompt_preview = rec["prompt"].replace("\n", " ")[:120]
+        print(f"    指令: {prompt_preview}")
+        if rec["latest_progress"]:
+            print(f"    最新流式进展 ({rec['partial_output_len']} chars):")
+            for line in rec["latest_progress"].splitlines():
+                print(f"      │ {line}")
+        else:
+            print("    最新流式进展: （等待子进程输出中…）")
+    print("─" * 78)
+    return 0
+
+
 def cmd_send(args: argparse.Namespace) -> int:
     orch = _build_orchestrator(args.config, args.db, no_speak=args.no_speak, auto_sync=False)
     prompt = " ".join(args.prompt).strip()
     if not prompt:
         print("错误: 指令内容不能为空。", file=sys.stderr)
         return 1
+
+    timeout_sec = int(getattr(args, "timeout", 0) or 0)
+    if getattr(args, "detach", False):
+        session = orch._require_session(args.name)
+        detached_cmd: List[str] = [sys.executable, "-m", "voicepilot.cli"]
+        if args.config:
+            detached_cmd.extend(["--config", args.config])
+        if args.db:
+            detached_cmd.extend(["--db", args.db])
+        if args.no_speak:
+            detached_cmd.append("--no-speak")
+        detached_cmd.extend(["send", "--wait", "--timeout", str(timeout_sec)])
+        if args.announce:
+            detached_cmd.append("--announce")
+        detached_cmd.extend(["--", session.name, prompt])
+
+        env = dict(os.environ)
+        src_dir = str(Path(__file__).resolve().parents[1])
+        existing_pp = env.get("PYTHONPATH", "")
+        if src_dir not in existing_pp.split(os.pathsep):
+            env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing_pp}" if existing_pp else src_dir
+
+        popen_kwargs: Dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "close_fds": True,
+            "env": env,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = (
+                getattr(subprocess, "DETACHED_PROCESS", 0)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            )
+        else:
+            popen_kwargs["start_new_session"] = True
+
+        proc = subprocess.Popen(detached_cmd, **popen_kwargs)
+        print(
+            f"🚀 已在脱离父窗口进程组后台向 [{session.name}] 派发任务 (worker_pid={proc.pid})。"
+        )
+        print(
+            f"   可用 `voxtower check {session.name}` 查看存活状态与流式进展，完成后将自动推入 FIFO 队列。"
+        )
+        return 0
+
     if args.wait:
-        item = orch.dispatch(args.name, prompt, wait=True)
+        item = orch.dispatch(args.name, prompt, wait=True, timeout_sec=timeout_sec)
         assert isinstance(item, InboxItem)
         print(f"✅ [{item.session_name}] 已完成并入队 (#{item.id}, {item.event_type.value}):")
         print(f"   摘要: {item.spoken_summary}")
@@ -227,7 +379,7 @@ def cmd_send(args: argparse.Namespace) -> int:
     else:
         # In single-shot CLI process, wait for completion unless running inside persistent console
         print(f"🚀 正在向 [{args.name}] 发送指令 ({prompt})...")
-        item = orch.dispatch(args.name, prompt, wait=True)
+        item = orch.dispatch(args.name, prompt, wait=True, timeout_sec=timeout_sec)
         assert isinstance(item, InboxItem)
         print(f"📬 已推入 FIFO 语音队列 (#{item.id} | 待处理共 {orch.store.pending_count()} 条)")
         print(f"   口语摘要: {item.spoken_summary}")
@@ -236,6 +388,9 @@ def cmd_send(args: argparse.Namespace) -> int:
 
 def cmd_next(args: argparse.Namespace) -> int:
     orch = _build_orchestrator(args.config, args.db, no_speak=args.no_speak, auto_sync=False)
+    raw = args.raw or orch.settings.pop_format == "raw"
+    if raw:
+        orch.settings.pop_format = "raw"
     if args.details:
         cur = orch.store.get_current_reading()
         if not cur:
@@ -243,6 +398,9 @@ def cmd_next(args: argparse.Namespace) -> int:
             cur = res[0] if res else None
         if not cur:
             print("📭 当前没有可查看详情的消息。")
+            return 0
+        if raw:
+            sys.stdout.write(cur.raw_output)
             return 0
         print(_c(f"=== #{cur.id} [{cur.session_name} / {cur.provider.value}] 完整输出 ===", "1;36"))
         print(cur.raw_output)
@@ -260,6 +418,9 @@ def cmd_next(args: argparse.Namespace) -> int:
         return 0
 
     item, announcement = res
+    if raw:
+        sys.stdout.write(item.raw_output)
+        return 0
     print(f"🔊 播报 (#{item.id} | {item.session_name}): {announcement}")
     return 0
 
@@ -562,6 +723,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="subcommand")
 
+    policy = sub.add_parser("policy", help="查看或切换权限拦截策略")
+    policy.add_argument("policy", choices=(*PERMISSION_POLICIES, "status"))
     sub.add_parser("console", help="启动交互式终端语音调度总台 (默认)")
     sub.add_parser("sync", help="自动扫描并接管本机正在运行/已有的 Antigravity / ChatGPT / Claude 会话")
     sub.add_parser("doctor", help="检测本机 Antigravity / ChatGPT(Codex) / Claude Code 登录复用状态")
@@ -595,9 +758,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("name", help="目标会话短名称")
     p_send.add_argument("prompt", nargs="+", help="指令内容")
     p_send.add_argument("--wait", action="store_true", default=True, help="等待完成后入队")
+    p_send.add_argument("--detach", action="store_true", help="脱离父窗口进程组后台运行 (start_new_session=True)")
+    p_send.add_argument("--timeout", type=int, default=0, help="单次任务执行超时秒数 (默认 0 = 无硬杀上限)")
     p_send.add_argument("--announce", action="store_true", help="完成后立即弹出并朗读")
 
-    p_next = sub.add_parser("next", help="按严格 FIFO 顺序取出并朗读下一条返回消息")
+    p_check = sub.add_parser("check", help="查看当前运行中会话的存活状态、已运行时长与最新流式进展")
+    p_check.add_argument("session", nargs="?", help="可选：只查看指定会话的运行状态与流式进展")
+    p_check.add_argument("--json", action="store_true", dest="as_json", help="以 JSON 格式输出")
+
+    p_next = sub.add_parser("next", aliases=["pop"], help="按严格 FIFO 顺序取出并朗读下一条返回消息")
+    p_next.add_argument("--raw", action="store_true", help="原样输出完整回复，不加摘要、标题或换行")
     p_next.add_argument("--skip", action="store_true", help="跳过当前消息并播报下一条")
     p_next.add_argument("--repeat", action="store_true", help="重新朗读当前消息")
     p_next.add_argument("--details", action="store_true", help="打印当前消息的完整原始输出/Diff")
@@ -621,6 +791,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     cmd = args.subcommand or "console"
 
     dispatch_map = {
+        "policy": cmd_policy,
         "console": cmd_console,
         "sync": cmd_sync,
         "doctor": cmd_doctor,
@@ -628,7 +799,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         "set": cmd_set,
         "list": cmd_list,
         "send": cmd_send,
+        "check": cmd_check,
         "next": cmd_next,
+        "pop": cmd_next,
         "wait": cmd_wait,
         "say": cmd_say,
         "speak": cmd_speak,

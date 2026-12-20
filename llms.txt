@@ -1,8 +1,10 @@
-# VoicePilot
+# VoxTower (formerly VoicePilot)
 
 > Voice control multiple coding agents hands-free: a zero-dependency multi-agent voice dispatcher, MCP server (Stdio & Streamable HTTP), and strict FIFO voice queue for Google Antigravity (`agy`), OpenAI ChatGPT/Codex (`codex`), and Anthropic Claude Code (`claude`).
 
-Repository: https://github.com/Jiaxin2006/VoicePilot
+Repository: https://github.com/Jiaxin2006/VoxTower
+PyPI Package: `voxtower` (CLI commands: `voxtower`, legacy alias `voicepilot`)
+MCP Registry Name: `io.github.Jiaxin2006/voxtower`
 License: MIT
 Language: Python 3.10+ (zero mandatory third-party core dependencies)
 
@@ -10,7 +12,7 @@ Language: Python 3.10+ (zero mandatory third-party core dependencies)
 
 Developers running multiple coding agents in parallel across different repositories face two problems: constant window/tab switching and overlapping, noisy terminal/audio notifications.
 
-VoicePilot solves both by providing:
+VoxTower solves both by providing:
 1. **Hands-Free Multi-Agent Voice Dispatch**: Command multiple coding agent sessions across Antigravity, ChatGPT/Codex, and Claude Code from one terminal voice console or from inside an active agent session via MCP.
 2. **Strict FIFO Voice Queue**: SQLite WAL-backed arrival-order inbox that strips noisy code blocks into 1-3 ear-friendly spoken sentences while preserving trailing approval questions, reading results one by one without talking over the user.
 3. **Zero API Key Requirement**: Automatically detects and reuses authenticated local CLIs (`agy`, `codex` logged in with ChatGPT Plus/Pro/Team, and `claude`), with optional REST API key fallbacks.
@@ -19,20 +21,28 @@ VoicePilot solves both by providing:
 ## Quick Start
 
 ```bash
-git clone https://github.com/Jiaxin2006/VoicePilot.git
-cd VoicePilot
-./voicepilot doctor          # Check local agy / codex / claude CLI readiness
-./voicepilot sync            # Auto-discover and adopt active local sessions
-./voicepilot console         # Start standalone terminal voice console
-./voicepilot install-plugin  # Install MCP server + skill for Antigravity, Codex, and Claude Code
+git clone https://github.com/Jiaxin2006/VoxTower.git
+cd VoxTower
+./voxtower doctor          # Check local agy / codex / claude CLI readiness
+./voxtower sync            # Auto-discover and adopt active local sessions
+./voxtower console         # Start standalone terminal voice console
+./voxtower install-plugin  # Install MCP server + skill for Antigravity, Codex, and Claude Code
 ```
+
+Or run via PyPI / `uvx` once published:
+
+```bash
+uvx voxtower mcp
+```
+
+*(Backward compatibility: `./voicepilot` and the `voicepilot` CLI alias remain fully supported.)*
 
 ## MCP Server Integration
 
-- **Stdio MCP Server**: `./voicepilot mcp` (dual-framing JSONL & Content-Length)
-- **Streamable HTTP MCP Server**: `./voicepilot mcp-http --port 8765` (for ChatGPT Web / Desktop Custom MCP Connectors)
+- **Stdio MCP Server**: `./voxtower mcp` or `uvx voxtower mcp` (dual-framing JSONL & Content-Length)
+- **Streamable HTTP MCP Server**: `./voxtower mcp-http --port 8765` (for ChatGPT Web / Desktop Custom MCP Connectors)
 
-### Exposed MCP Tools
+### Exposed MCP Tools (Backward-Compatible `voicepilot_*` Tool Names)
 - `voicepilot_doctor`: Check local CLI authentication and environment readiness.
 - `voicepilot_sync_sessions`: Auto-discover and adopt existing local Antigravity, Codex, and Claude Code sessions.
 - `voicepilot_open_conversation`: Open a new coding agent conversation in any local project folder (fuzzy path matching) with optional provider, model, effort, and initial prompt.
@@ -47,9 +57,11 @@ cd VoicePilot
 
 ## Key Files
 
-- [README.md](https://github.com/Jiaxin2006/VoicePilot/blob/main/README.md): Full English documentation and command examples.
-- [README_zh.md](https://github.com/Jiaxin2006/VoicePilot/blob/main/README_zh.md): Full Chinese documentation.
-- [antigravity-plugin/skills/voicepilot/SKILL.md](https://github.com/Jiaxin2006/VoicePilot/blob/main/antigravity-plugin/skills/voicepilot/SKILL.md): Agent skill instructions for cross-agent voice orchestration.
-- [src/voicepilot/mcp_server.py](https://github.com/Jiaxin2006/VoicePilot/blob/main/src/voicepilot/mcp_server.py): Stdio MCP server implementation.
-- [src/voicepilot/orchestrator.py](https://github.com/Jiaxin2006/VoicePilot/blob/main/src/voicepilot/orchestrator.py): Concurrent worker pool and natural-language voice router.
-- [src/voicepilot/store.py](https://github.com/Jiaxin2006/VoicePilot/blob/main/src/voicepilot/store.py): SQLite WAL session registry and atomic FIFO inbox queue.
+- [README.md](https://github.com/Jiaxin2006/VoxTower/blob/main/README.md): Full English documentation and command examples.
+- [README_zh.md](https://github.com/Jiaxin2006/VoxTower/blob/main/README_zh.md): Full Chinese documentation.
+- [server.json](https://github.com/Jiaxin2006/VoxTower/blob/main/server.json): Official MCP Registry manifest (`io.github.Jiaxin2006/voxtower`).
+- [antigravity-plugin/skills/voicepilot/SKILL.md](https://github.com/Jiaxin2006/VoxTower/blob/main/antigravity-plugin/skills/voicepilot/SKILL.md): Agent skill instructions for cross-agent voice orchestration.
+- [src/voicepilot/mcp_server.py](https://github.com/Jiaxin2006/VoxTower/blob/main/src/voicepilot/mcp_server.py): Stdio MCP server implementation.
+- [src/voicepilot/orchestrator.py](https://github.com/Jiaxin2006/VoxTower/blob/main/src/voicepilot/orchestrator.py): Concurrent worker pool and natural-language voice router.
+- [src/voicepilot/store.py](https://github.com/Jiaxin2006/VoxTower/blob/main/src/voicepilot/store.py): SQLite WAL session registry and atomic FIFO inbox queue.
+- [src/voicepilot/ratelimit.py](https://github.com/Jiaxin2006/VoxTower/blob/main/src/voicepilot/ratelimit.py): Provider quota & rate-limit handling.

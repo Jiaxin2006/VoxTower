@@ -37,6 +37,9 @@ class TestVoicePilotAcceptance(unittest.TestCase):
     def setUp(self) -> None:
         self.tmpdir = tempfile.TemporaryDirectory()
         self.root = Path(self.tmpdir.name)
+        locks = patch("voicepilot.ratelimit.lock_directory", return_value=self.root / "locks")
+        locks.start()
+        self.addCleanup(locks.stop)
         self.db_path = self.root / "state.db"
         self.proj_a = self.root / "proj_a"
         self.proj_b = self.root / "proj_b"

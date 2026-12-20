@@ -6,9 +6,10 @@ import json
 import os
 import sqlite3
 import threading
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Union
 
 from voicepilot.models import (
     AdapterResult,
@@ -16,6 +17,7 @@ from voicepilot.models import (
     EventType,
     InboxItem,
     InboxStatus,
+    InflightJob,
     Provider,
     SessionConfig,
     SessionStatus,
@@ -25,6 +27,36 @@ from voicepilot.models import (
 def _utc_now() -> str:
     """Return current UTC timestamp in ISO-8601 format."""
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def is_pid_alive(pid: int) -> bool:
+    """Return True if a process with the given OS PID is currently alive."""
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        process_query_limited = 0x1000
+        still_active = 259
+        handle = ctypes.windll.kernel32.OpenProcess(process_query_limited, False, pid)
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == still_active
+            return False
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
 
 
 _SCHEMA_SQL = """
@@ -71,6 +103,19 @@ CREATE TABLE IF NOT EXISTS inbox_queue (
 );
 
 CREATE INDEX IF NOT EXISTS idx_inbox_status_id ON inbox_queue(status, id);
+
+CREATE TABLE IF NOT EXISTS inflight_jobs (
+    job_id TEXT PRIMARY KEY,
+    session_name TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    worker_pid INTEGER NOT NULL,
+    started_at TEXT NOT NULL,
+    heartbeat_at TEXT NOT NULL,
+    partial_output TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'running'
+);
+
+CREATE INDEX IF NOT EXISTS idx_inflight_status_session ON inflight_jobs(status, session_name);
 """
 
 
@@ -182,6 +227,19 @@ class StateStore:
             effort_used=row["effort_used"],
             created_at=row["created_at"],
             handled_at=row["handled_at"],
+        )
+
+    @staticmethod
+    def _row_to_inflight(row: sqlite3.Row) -> InflightJob:
+        return InflightJob(
+            job_id=row["job_id"],
+            session_name=row["session_name"],
+            prompt=row["prompt"],
+            worker_pid=int(row["worker_pid"]),
+            started_at=row["started_at"],
+            heartbeat_at=row["heartbeat_at"],
+            partial_output=row["partial_output"] or "",
+            status=row["status"],
         )
 
     # ------------------------------------------------------------------
@@ -593,12 +651,18 @@ class StateStore:
         row = conn.execute("SELECT * FROM inbox_queue WHERE id = ?", (cursor.lastrowid,)).fetchone()
         return StateStore._row_to_inbox(row)
 
-    def complete_turn(self, session: SessionConfig, result: AdapterResult) -> InboxItem:
-        """Commit the reply, runtime state and durable FIFO ID together."""
-        if not result.ok:
-            event, status = EventType.ERROR, SessionStatus.ERROR
-        elif result.requires_approval:
+    def complete_turn(
+        self,
+        session: SessionConfig,
+        result: AdapterResult,
+        *,
+        job_id: Optional[str] = None,
+    ) -> InboxItem:
+        """Commit the reply, runtime state, inflight completion and durable FIFO ID together."""
+        if result.requires_approval:
             event, status = EventType.APPROVAL_NEEDED, SessionStatus.WAITING_APPROVAL
+        elif not result.ok:
+            event, status = EventType.ERROR, SessionStatus.ERROR
         else:
             event, status = EventType.REPLY, SessionStatus.IDLE
         model = result.model_used or session.model
@@ -628,6 +692,13 @@ class StateStore:
                     conn, session.name, session.provider, session.project_dir,
                     event, summary, output, model, effort, now,
                 )
+                if job_id:
+                    conn.execute(
+                        """UPDATE inflight_jobs
+                           SET status = ?, heartbeat_at = ?
+                           WHERE job_id = ?""",
+                        ("completed", now, job_id),
+                    )
                 conn.execute("COMMIT")
                 return item
             except Exception:
@@ -907,3 +978,292 @@ class StateStore:
                 raise
             finally:
                 self._close_if_ephemeral(conn)
+
+    # ------------------------------------------------------------------
+    # Durable Inflight Jobs & Crash Recovery
+    # ------------------------------------------------------------------
+
+    def create_inflight_job(
+        self,
+        session_name: str,
+        prompt: str,
+        *,
+        worker_pid: Optional[int] = None,
+        job_id: Optional[str] = None,
+        partial_output: str = "",
+        status: str = "running",
+    ) -> InflightJob:
+        """Atomically persist an in-flight job record before starting execution."""
+        jid = job_id or uuid.uuid4().hex
+        pid = int(worker_pid) if worker_pid is not None else os.getpid()
+        now = _utc_now()
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                conn.execute(
+                    """
+                    INSERT INTO inflight_jobs (
+                        job_id, session_name, prompt, worker_pid,
+                        started_at, heartbeat_at, partial_output, status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (jid, session_name, prompt, pid, now, now, partial_output or "", status),
+                )
+                row = conn.execute(
+                    "SELECT * FROM inflight_jobs WHERE job_id = ?",
+                    (jid,),
+                ).fetchone()
+                conn.execute("COMMIT;")
+                return self._row_to_inflight(row)
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+            finally:
+                self._close_if_ephemeral(conn)
+
+    def update_inflight_heartbeat(
+        self,
+        job_id: str,
+        *,
+        partial_output: Optional[str] = None,
+        worker_pid: Optional[int] = None,
+        max_partial_chars: int = 200_000,
+    ) -> Optional[InflightJob]:
+        """Refresh heartbeat_at and optionally persist latest streaming partial_output."""
+        now = _utc_now()
+        trimmed: Optional[str] = None
+        if partial_output is not None:
+            trimmed = (
+                partial_output[-max_partial_chars:]
+                if len(partial_output) > max_partial_chars
+                else partial_output
+            )
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                row = conn.execute(
+                    "SELECT * FROM inflight_jobs WHERE job_id = ?",
+                    (job_id,),
+                ).fetchone()
+                if row is None:
+                    conn.execute("ROLLBACK;")
+                    return None
+
+                new_partial = row["partial_output"] if trimmed is None else trimmed
+                new_pid = int(row["worker_pid"]) if worker_pid is None else int(worker_pid)
+                conn.execute(
+                    """
+                    UPDATE inflight_jobs
+                    SET heartbeat_at = ?, partial_output = ?, worker_pid = ?
+                    WHERE job_id = ?
+                    """,
+                    (now, new_partial, new_pid, job_id),
+                )
+                updated = conn.execute(
+                    "SELECT * FROM inflight_jobs WHERE job_id = ?",
+                    (job_id,),
+                ).fetchone()
+                conn.execute("COMMIT;")
+                return self._row_to_inflight(updated)
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+            finally:
+                self._close_if_ephemeral(conn)
+
+    def finish_inflight_job(self, job_id: str, status: str = "completed") -> bool:
+        """Mark an inflight job as finished (completed/failed/recovered)."""
+        now = _utc_now()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                cursor = conn.execute(
+                    """
+                    UPDATE inflight_jobs
+                    SET status = ?, heartbeat_at = ?
+                    WHERE job_id = ?
+                    """,
+                    (status, now, job_id),
+                )
+                conn.execute("COMMIT;")
+                return cursor.rowcount > 0
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+            finally:
+                self._close_if_ephemeral(conn)
+
+    def get_inflight_job(self, job_id: str) -> Optional[InflightJob]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM inflight_jobs WHERE job_id = ?",
+                    (job_id,),
+                ).fetchone()
+                return self._row_to_inflight(row) if row is not None else None
+            finally:
+                self._close_if_ephemeral(conn)
+
+    def list_inflight_jobs(
+        self,
+        *,
+        session_name: Optional[str] = None,
+        active_only: bool = True,
+    ) -> List[InflightJob]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                clauses: List[str] = []
+                params: List[Any] = []
+                if active_only:
+                    clauses.append("status = ?")
+                    params.append("running")
+                if session_name:
+                    clauses.append("LOWER(session_name) = LOWER(?)")
+                    params.append(session_name.strip())
+                where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+                rows = conn.execute(
+                    f"SELECT * FROM inflight_jobs {where} ORDER BY started_at ASC",
+                    tuple(params),
+                ).fetchall()
+                return [self._row_to_inflight(r) for r in rows]
+            finally:
+                self._close_if_ephemeral(conn)
+
+    def recover_dead_inflight_jobs(
+        self,
+        pid_checker: Optional[Callable[[int], bool]] = None,
+    ) -> List[InboxItem]:
+        """Scan running inflight jobs and enqueue recovery alerts for dead worker PIDs."""
+        checker = pid_checker or is_pid_alive
+        running_jobs = self.list_inflight_jobs(active_only=True)
+        recovered_items: List[InboxItem] = []
+
+        for job in running_jobs:
+            if checker(job.worker_pid):
+                continue
+
+            with self._lock:
+                conn = self._connect()
+                try:
+                    conn.execute("BEGIN IMMEDIATE;")
+                    row = conn.execute(
+                        "SELECT * FROM inflight_jobs WHERE job_id = ? AND status = 'running'",
+                        (job.job_id,),
+                    ).fetchone()
+                    if row is None:
+                        conn.execute("COMMIT;")
+                        continue
+
+                    latest = self._row_to_inflight(row)
+                    now = _utc_now()
+                    cursor = conn.execute(
+                        """
+                        UPDATE inflight_jobs
+                        SET status = 'recovered', heartbeat_at = ?
+                        WHERE job_id = ? AND status = 'running'
+                        """,
+                        (now, latest.job_id),
+                    )
+                    if cursor.rowcount == 0:
+                        conn.execute("COMMIT;")
+                        continue
+
+                    sess_row = conn.execute(
+                        "SELECT * FROM sessions WHERE name = ?",
+                        (latest.session_name,),
+                    ).fetchone()
+                    if sess_row is not None:
+                        sess = self._row_to_session(sess_row)
+                        provider = sess.provider
+                        project_dir = sess.project_dir
+                        model_used = sess.model
+                        effort_used: Optional[str] = sess.effort.value
+                    else:
+                        provider = Provider.MOCK
+                        project_dir = ""
+                        model_used = None
+                        effort_used = None
+
+                    partial = (latest.partial_output or "").strip()
+                    err_notice = (
+                        f"任务工作进程 (PID {latest.worker_pid}) 意外终止，已自动恢复未入队消息。"
+                    )
+                    if partial:
+                        snippet = partial[-160:].replace("\n", " ").strip()
+                        spoken_summary = (
+                            f"{latest.session_name} 的任务被异常中断（worker PID {latest.worker_pid} 已退出），"
+                            f"已保留部分输出：{snippet}"
+                        )
+                        raw_output = (
+                            f"[中断恢复 | job_id={latest.job_id} | worker_pid={latest.worker_pid}]\n"
+                            f"原指令：{latest.prompt}\n"
+                            f"开始时间：{latest.started_at} | 最后心跳：{latest.heartbeat_at}\n"
+                            f"状态：{err_notice}\n\n"
+                            f"--- 中断前保留的部分输出 ---\n{partial}"
+                        )
+                    else:
+                        spoken_summary = (
+                            f"{latest.session_name} 的任务被异常中断（worker PID {latest.worker_pid} 已退出），"
+                            "中断前尚未产出流式输出。"
+                        )
+                        raw_output = (
+                            f"[中断恢复 | job_id={latest.job_id} | worker_pid={latest.worker_pid}]\n"
+                            f"原指令：{latest.prompt}\n"
+                            f"开始时间：{latest.started_at} | 最后心跳：{latest.heartbeat_at}\n"
+                            f"状态：{err_notice}\n\n"
+                            "（中断前未捕获到流式输出。）"
+                        )
+
+                    conn.execute(
+                        """
+                        INSERT INTO turns (session_name, role, content, model, effort, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (latest.session_name, "error", raw_output, model_used, effort_used, now),
+                    )
+                    conn.execute(
+                        """
+                        UPDATE sessions
+                        SET status = ?, last_error = ?, updated_at = ?
+                        WHERE name = ? AND status = ?
+                        """,
+                        (
+                            SessionStatus.ERROR.value,
+                            err_notice,
+                            now,
+                            latest.session_name,
+                            SessionStatus.RUNNING.value,
+                        ),
+                    )
+                    item = self._insert_inbox(
+                        conn,
+                        latest.session_name,
+                        provider,
+                        project_dir,
+                        EventType.ERROR,
+                        spoken_summary,
+                        raw_output,
+                        model_used,
+                        effort_used,
+                        now,
+                    )
+                    conn.execute("COMMIT;")
+                    recovered_items.append(item)
+                except Exception:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK;")
+                    raise
+                finally:
+                    self._close_if_ephemeral(conn)
+
+        return recovered_items

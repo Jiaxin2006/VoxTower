@@ -8,13 +8,12 @@ from pathlib import Path
 import shutil
 import subprocess
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 import urllib.error
 import urllib.request
-import uuid
 
 from voicepilot.adapters.base import (
-    BaseAgentAdapter,
+    LimitedAdapter,
     condense_for_speech,
     detect_approval_needed,
 )
@@ -87,6 +86,16 @@ def _extract_conv_id(obj: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _denials(event: Dict[str, Any]) -> List[Any]:
+    actions = []
+    for obj in (event, event.get("metadata"), event.get("result")):
+        if isinstance(obj, dict):
+            denied = obj.get("denied_actions") or obj.get("deniedActions")
+            if denied:
+                actions.extend(denied if isinstance(denied, list) else [denied])
+    return actions
+
+
 def parse_agy_output(stdout: str) -> Tuple[str, Optional[str], Dict[str, Any]]:
     """Parse `agy` stdout supporting single JSON object, NDJSON lines, or plain text."""
     stripped = (stdout or "").strip()
@@ -104,7 +113,10 @@ def parse_agy_output(stdout: str) -> Tuple[str, Optional[str], Dict[str, Any]]:
                     text = _extract_text_value(parsed[key])
                     if text:
                         break
-            return text.strip(), conv_id, parsed
+            denied = _denials(parsed)
+            if denied:
+                parsed["denied_actions"] = denied
+            return text, conv_id, parsed
     except json.JSONDecodeError:
         pass
 
@@ -154,10 +166,14 @@ def parse_agy_output(stdout: str) -> Tuple[str, Optional[str], Dict[str, Any]]:
                 if candidate:
                     chunks.append(candidate)
 
-        reply = (final_text or "\n".join(chunks)).strip()
+        reply = final_text or "\n".join(chunks)
         if not reply and plain_lines:
             reply = "\n".join(plain_lines).strip()
-        return reply, conv_id, {"event_count": len(json_events), "last_event": json_events[-1]}
+        meta = {"event_count": len(json_events), "last_event": json_events[-1]}
+        denied = [action for event in json_events for action in _denials(event)]
+        if denied:
+            meta["denied_actions"] = denied
+        return reply, conv_id, meta
 
     # 3. Plain text fallback
     return stripped, None, {}
@@ -212,7 +228,7 @@ def list_antigravity_app_conversations(page_size: int = 20) -> List[Dict[str, An
     return []
 
 
-class AntigravityAdapter(BaseAgentAdapter):
+class AntigravityAdapter(LimitedAdapter):
     """Adapter for Google Antigravity (`agy` CLI) with Gemini REST API fallback."""
 
     provider = Provider.ANTIGRAVITY
@@ -236,12 +252,14 @@ class AntigravityAdapter(BaseAgentAdapter):
         cmd.extend(["-p", prompt])
         return cmd
 
-    def send(
+    def _send(
         self,
         session: SessionConfig,
         prompt: str,
         history: Optional[List[Dict[str, Any]]] = None,
-        timeout_sec: int = 600,
+        timeout_sec: int = 0,
+        on_progress: Optional[Callable[[str], None]] = None,
+        on_heartbeat: Optional[Callable[[], None]] = None,
     ) -> AdapterResult:
         start_ts = time.monotonic()
         cwd = Path(session.project_dir).expanduser()
@@ -259,7 +277,12 @@ class AntigravityAdapter(BaseAgentAdapter):
 
         gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
         requested_backend = str(session.extra.get("backend", "auto")).strip().lower()
-        if requested_backend in {"gemini", "api", "rest"} and gemini_key:
+        if requested_backend == "agy_cli_only":
+            gemini_key = ""
+        if requested_backend in {"gemini", "api", "rest"}:
+            if not gemini_key:
+                msg = "未设置 GEMINI_API_KEY，无法使用 Gemini REST 后端。"
+                return AdapterResult(False, msg, msg, session.external_session_id, error=msg)
             return self._send_gemini_rest(session, prompt, cwd, history, timeout_sec, gemini_key, start_ts)
 
         agy_bin = find_agy_binary()
@@ -293,9 +316,8 @@ class AntigravityAdapter(BaseAgentAdapter):
         # Build clean environment so a stale GEMINI_API_KEY in shell profile does not
         # hijack `agy` CLI away from the user's paid Google Account OAuth subscription.
         child_env = dict(os.environ)
-        if not session.extra.get("use_api_key"):
-            child_env.pop("GEMINI_API_KEY", None)
-            child_env.pop("GOOGLE_API_KEY", None)
+        child_env.pop("GEMINI_API_KEY", None)
+        child_env.pop("GOOGLE_API_KEY", None)
 
         effective_session = session
         injected_prompt = prompt
@@ -334,7 +356,7 @@ class AntigravityAdapter(BaseAgentAdapter):
             )
 
         try:
-            proc = subprocess.run(
+            proc = self.limiter.run_cli(
                 self.build_command(agy_bin, effective_session, injected_prompt),
                 cwd=str(cwd),
                 env=child_env,
@@ -342,6 +364,8 @@ class AntigravityAdapter(BaseAgentAdapter):
                 capture_output=True,
                 text=True,
                 timeout=timeout_sec,
+                on_progress=on_progress,
+                on_heartbeat=on_heartbeat,
             )
         except subprocess.TimeoutExpired:
             return AdapterResult(
@@ -381,11 +405,22 @@ class AntigravityAdapter(BaseAgentAdapter):
 
         reply_text, parsed_conv_id, parsed_meta = parse_agy_output(proc.stdout)
         conv_id = parsed_conv_id or session.external_session_id
+        metadata = {"backend": "agy_cli", "parsed": parsed_meta}
+        if parsed_conv_id:
+            metadata["cli_resume_id"] = parsed_conv_id
+        denied = parsed_meta.get("denied_actions")
+        if proc.stderr and not denied:
+            _, _, diagnostics = parse_agy_output(proc.stderr)
+            denied = diagnostics.get("denied_actions")
+        if denied:
+            metadata["denied_actions"] = denied
         if proc.returncode != 0:
             err_detail = (proc.stderr or proc.stdout or f"agy exited with code {proc.returncode}").strip()
+            approval = bool(denied) or detect_approval_needed(reply_text or err_detail)
             return AdapterResult(
                 ok=False,
-                raw_text=err_detail,
+                raw_text=reply_text if approval and reply_text else err_detail,
+                requires_approval=approval,
                 spoken_summary=condense_for_speech(f"Antigravity 执行失败：{err_detail}")
                 or "Antigravity 命令执行失败。",
                 external_session_id=conv_id,
@@ -393,12 +428,12 @@ class AntigravityAdapter(BaseAgentAdapter):
                 model_used=session.model or "agy-default",
                 effort_used=session.effort.value,
                 duration_sec=round(time.monotonic() - start_ts, 3),
-                metadata={"backend": "agy_cli", "returncode": proc.returncode},
+                metadata={**metadata, "returncode": proc.returncode},
             )
 
         raw_text = reply_text or (proc.stdout or "").strip() or "任务已完成。"
         spoken = condense_for_speech(raw_text) or "任务已完成。"
-        needs_approval = detect_approval_needed(raw_text)
+        needs_approval = bool(denied) or detect_approval_needed(raw_text)
         return AdapterResult(
             ok=True,
             raw_text=raw_text,
@@ -408,7 +443,7 @@ class AntigravityAdapter(BaseAgentAdapter):
             model_used=session.model or "agy-default",
             effort_used=session.effort.value,
             duration_sec=round(time.monotonic() - start_ts, 3),
-            metadata={"backend": "agy_cli", "parsed": parsed_meta},
+            metadata=metadata,
         )
 
     def _send_gemini_rest(
@@ -470,10 +505,11 @@ class AntigravityAdapter(BaseAgentAdapter):
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=min(timeout_sec, 300)) as resp:
-                body = json.loads(resp.read().decode("utf-8", errors="replace"))
+            http_timeout = min(timeout_sec, 300) if timeout_sec > 0 else 300
+            body = self.limiter.request_json(req, timeout=http_timeout)
         except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")
+            with exc:
+                err_body = exc.read().decode("utf-8", errors="replace")
             return AdapterResult(
                 ok=False,
                 raw_text=err_body,
@@ -507,13 +543,12 @@ class AntigravityAdapter(BaseAgentAdapter):
             if parts_text:
                 break
 
-        raw_text = "\n".join(parts_text).strip() or "任务已完成。"
-        ext_id = session.external_session_id or f"gemini-rest-{uuid.uuid4().hex[:12]}"
+        raw_text = "\n".join(parts_text) or "任务已完成。"
         return AdapterResult(
             ok=True,
             raw_text=raw_text,
             spoken_summary=condense_for_speech(raw_text) or "任务已完成。",
-            external_session_id=ext_id,
+            external_session_id=session.external_session_id,
             requires_approval=detect_approval_needed(raw_text),
             model_used=model_name,
             effort_used=session.effort.value,
