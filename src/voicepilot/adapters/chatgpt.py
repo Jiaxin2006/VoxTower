@@ -197,15 +197,15 @@ class ChatGPTAdapter(BaseAgentAdapter):
         mapped_effort = map_codex_effort(session.effort)
 
         if session.external_session_id:
-            cmd: List[str] = [
-                codex_bin,
-                "exec",
+            cmd: List[str] = [codex_bin, "exec"]
+            if session.mode in {"auto", "accept-edits"}:
+                cmd.append("--approve-for-me")
+            cmd.extend([
                 "resume",
                 "--json",
                 "--skip-git-repo-check",
-            ]
-            if session.mode in {"auto", "accept-edits"}:
-                cmd.append("--full-auto")
+                "--trust",
+            ])
             if session.model:
                 cmd.extend(["-m", session.model])
             cmd.extend(["-c", f'model_reasoning_effort="{mapped_effort}"'])
@@ -217,11 +217,12 @@ class ChatGPTAdapter(BaseAgentAdapter):
             "exec",
             "--json",
             "--skip-git-repo-check",
+            "--trust",
             "-C",
             str(resolved_cwd),
         ]
         if session.mode in {"auto", "accept-edits"}:
-            cmd.append("--full-auto")
+            cmd.append("--approve-for-me")
         if session.model:
             cmd.extend(["-m", session.model])
         cmd.extend(["-c", f'model_reasoning_effort="{mapped_effort}"'])

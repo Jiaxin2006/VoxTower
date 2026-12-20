@@ -238,8 +238,8 @@ class AntigravityAdapter(BaseAgentAdapter):
         session: SessionConfig,
         prompt: str,
     ) -> List[str]:
-        """Construct the verified `agy` headless CLI invocation."""
-        cmd: List[str] = [agy_bin, "-p", "--output-format", "json"]
+        """Construct the verified `agy` headless CLI invocation (`-p` takes prompt as its value)."""
+        cmd: List[str] = [agy_bin, "--output-format", "json"]
         if session.model:
             cmd.extend(["--model", session.model])
         if session.effort:
@@ -248,7 +248,7 @@ class AntigravityAdapter(BaseAgentAdapter):
             cmd.extend(["--mode", session.mode])
         if session.external_session_id:
             cmd.extend(["--resume", session.external_session_id])
-        cmd.append(prompt)
+        cmd.extend(["-p", prompt])
         return cmd
 
     def send(
