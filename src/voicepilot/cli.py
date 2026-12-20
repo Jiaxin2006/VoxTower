@@ -212,7 +212,7 @@ def cmd_list(args: argparse.Namespace) -> int:
 
 
 def cmd_send(args: argparse.Namespace) -> int:
-    orch = _build_orchestrator(args.config, args.db, no_speak=args.no_speak)
+    orch = _build_orchestrator(args.config, args.db, no_speak=args.no_speak, auto_sync=False)
     prompt = " ".join(args.prompt).strip()
     if not prompt:
         print("错误: 指令内容不能为空。", file=sys.stderr)
@@ -235,7 +235,7 @@ def cmd_send(args: argparse.Namespace) -> int:
 
 
 def cmd_next(args: argparse.Namespace) -> int:
-    orch = _build_orchestrator(args.config, args.db, no_speak=args.no_speak)
+    orch = _build_orchestrator(args.config, args.db, no_speak=args.no_speak, auto_sync=False)
     if args.details:
         cur = orch.store.get_current_reading()
         if not cur:
@@ -265,7 +265,7 @@ def cmd_next(args: argparse.Namespace) -> int:
 
 
 def cmd_say(args: argparse.Namespace) -> int:
-    orch = _build_orchestrator(args.config, args.db, no_speak=args.no_speak)
+    orch = _build_orchestrator(args.config, args.db, no_speak=args.no_speak, auto_sync=False)
     utterance = " ".join(args.utterance).strip()
     results = orch.execute_voice_command(
         utterance,
@@ -361,6 +361,35 @@ def cmd_console(args: argparse.Namespace) -> int:
             last_feedback = "\n".join(summaries) if summaries else "指令已执行。"
     finally:
         orch.voice.stop_speaking()
+    return 0
+
+
+def cmd_speak(args: argparse.Namespace) -> int:
+    """Persistently toggle automatic local TTS voice readout (`on` | `off` | `status`)."""
+    cfg_path = Path(args.config).expanduser() if args.config else (Path.home() / ".voicepilot" / "config.toml")
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    mode = args.state.lower()
+    if mode == "status":
+        settings = load_config(args.config)
+        state_txt = "开启 (语音朗读 + 文本)" if settings.auto_speak else "关闭 (仅接收文本)"
+        print(f"🔊 当前语音播报开关状态: {state_txt} ({cfg_path})")
+        return 0
+
+    enable = mode in {"on", "true", "1"}
+    lines: List[str] = []
+    replaced = False
+    if cfg_path.is_file():
+        for line in cfg_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.strip().startswith("auto_speak"):
+                lines.append(f"auto_speak = {'true' if enable else 'false'}")
+                replaced = True
+            else:
+                lines.append(line)
+    if not replaced:
+        lines.insert(0, f"auto_speak = {'true' if enable else 'false'}")
+    cfg_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    label = "🔊 已开启自动语音朗读播报" if enable else "🔇 已切换为仅接收文本消息（静音）"
+    print(f"{label}（已保存至 {cfg_path}）")
     return 0
 
 
@@ -580,6 +609,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_say = sub.add_parser("say", help="直接解析并执行一句自然语言多意图语音口令")
     p_say.add_argument("utterance", nargs="+", help="口语指令文本")
 
+    p_speak = sub.add_parser("speak", help="持久化切换自动语音朗读开关 (on=语音念出, off=仅接收文本)")
+    p_speak.add_argument("state", choices=["on", "off", "status"], default="status", nargs="?", help="on | off | status")
+
     return parser
 
 
@@ -599,6 +631,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "next": cmd_next,
         "wait": cmd_wait,
         "say": cmd_say,
+        "speak": cmd_speak,
         "mcp": cmd_mcp,
         "mcp-http": cmd_mcp_http,
         "install-plugin": cmd_install_plugin,

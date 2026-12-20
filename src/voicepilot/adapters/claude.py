@@ -321,7 +321,7 @@ class ClaudeAdapter(BaseAgentAdapter):
         if (is_error or proc.returncode != 0 or result_text.lower().startswith("not logged in")) and _looks_like_auth_error(
             combined_diag
         ):
-            if api_key and requested_backend == "auto":
+            if not proc.returncode and api_key and requested_backend == "auto":
                 return self._send_anthropic_rest(session, prompt, cwd, history, timeout_sec, api_key, start_ts)
             return AdapterResult(
                 ok=False,
@@ -335,7 +335,7 @@ class ClaudeAdapter(BaseAgentAdapter):
                 metadata={"backend": "claude_cli", "subtype": subtype, "auth_required": True},
             )
 
-        if is_error or (proc.returncode != 0 and not result_text):
+        if is_error or proc.returncode != 0:
             err_msg = result_text or (proc.stderr or proc.stdout or f"claude exited with {proc.returncode}").strip()
             return AdapterResult(
                 ok=False,

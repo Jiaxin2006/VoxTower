@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import Future
 import json
+import re
 import sys
 import threading
 from typing import Any, BinaryIO, Dict, List, Optional, Tuple, Union
@@ -284,6 +285,38 @@ MCP_TOOLS: List[Dict[str, Any]] = [
         required=["utterance"],
     ),
 ]
+
+
+_MAX_FRAME = 8 * 1024 * 1024
+_MAX_HEADERS = 16384
+_SCHEMAS = {tool["name"]: tool["inputSchema"] for tool in MCP_TOOLS}
+
+
+class _FrameError(ValueError):
+    def __init__(self, framing: str, message: str):
+        super().__init__(message)
+        self.framing = framing
+
+
+def _decode_payload(body: bytes) -> Any:
+    payload = json.loads(body.decode("utf-8"))
+    # Reject non-finite numbers and unpaired surrogates before tool execution.
+    json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return payload
+
+
+def _valid_argument(value: Any, schema: Dict[str, Any]) -> bool:
+    types = {"object": dict, "array": list, "integer": int, "boolean": bool, "string": str}
+    if type(value) is not types[schema["type"]]:
+        return False
+    if isinstance(value, list):
+        return all(_valid_argument(item, schema["items"]) for item in value)
+    if isinstance(value, dict):
+        return all(key in value for key in schema.get("required", [])) and all(
+            _valid_argument(value[key], spec)
+            for key, spec in schema["properties"].items() if key in value
+        )
+    return True
 
 
 class MCPServer:
@@ -606,40 +639,31 @@ class MCPServer:
     ) -> Optional[Union[Dict[str, Any], List[Dict[str, Any]]]]:
         """Process one JSON-RPC 2.0 request/notification (or batch) and return response."""
         if isinstance(message, list):
-            responses = []
-            for entry in message:
-                if isinstance(entry, dict):
-                    resp = self._handle_single(entry)
-                    if resp is not None:
-                        responses.append(resp)
-            return responses if responses else None
-
-        if not isinstance(message, dict):
-            return {
-                "jsonrpc": "2.0",
-                "id": None,
-                "error": {"code": -32600, "message": "Invalid Request"},
-            }
-
+            if not message:
+                return self._error(None, -32600, "Empty batch")
+            responses = [self._handle_single(entry) for entry in message]
+            return [response for response in responses if response is not None] or None
         return self._handle_single(message)
 
-    def _handle_single(self, req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        has_id = "id" in req
-        msg_id = req.get("id")
-        method = req.get("method")
-        params = req.get("params") or {}
-
-        if not isinstance(method, str):
-            if not has_id:
-                return None
-            return self._error(msg_id, -32600, "Invalid JSON-RPC request: missing method")
-
-        # Notifications (no "id") never receive a response frame
-        if not has_id or method.startswith("notifications/"):
+    def _handle_single(self, req: Any) -> Optional[Dict[str, Any]]:
+        if (not isinstance(req, dict) or req.get("jsonrpc") != "2.0"
+                or not isinstance(req.get("method"), str)
+                or type(req.get("id")) not in (str, int, float, type(None))):
+            return self._error(None, -32600, "Invalid Request")
+        if "id" not in req:
             return None
+        msg_id = req["id"]
+        method = req["method"]
+        params = req.get("params", {})
+        if not isinstance(params, dict):
+            return self._error(msg_id, -32602, "Expected an object for params")
 
         if method == "initialize":
-            client_ver = str(params.get("protocolVersion") or "")
+            client_ver = params.get("protocolVersion", "")
+            if (not isinstance(client_ver, str)
+                    or not isinstance(params.get("capabilities", {}), dict)
+                    or not isinstance(params.get("clientInfo", {}), dict)):
+                return self._error(msg_id, -32602, "Invalid initialization parameters")
             negotiated = (
                 client_ver
                 if client_ver in _SUPPORTED_PROTOCOL_VERSIONS
@@ -678,14 +702,12 @@ class MCPServer:
             return self._ok(msg_id, {"prompts": []})
 
         if method == "tools/call":
-            if not isinstance(params, dict):
-                return self._error(msg_id, -32602, "Invalid params for tools/call")
             tool_name = params.get("name")
-            tool_args = params.get("arguments") or {}
+            tool_args = params.get("arguments", {})
             if not isinstance(tool_name, str) or tool_name not in self._tool_handlers:
                 return self._error(msg_id, -32602, f"Unknown tool: {tool_name}")
-            if not isinstance(tool_args, dict):
-                return self._error(msg_id, -32602, "Tool 'arguments' must be an object")
+            if not _valid_argument(tool_args, _SCHEMAS[tool_name]):
+                return self._error(msg_id, -32602, "Invalid tool arguments")
 
             try:
                 result_obj = self._tool_handlers[tool_name](tool_args)
@@ -752,35 +774,40 @@ class MCPServer:
     ) -> Optional[Tuple[Any, str]]:
         """Read next JSON-RPC message and return (parsed_json, framing_mode)."""
         while True:
-            line = instream.readline()
+            line = instream.readline(_MAX_FRAME + 1)
             if not line:
-                return None  # EOF
+                return None
+            if len(line) > _MAX_FRAME:
+                while line and not line.endswith(b"\n"):
+                    line = instream.readline(65536)
+                raise _FrameError("line", "Frame too large")
+            body = line.strip()
+            if body:
+                break
 
-            stripped = line.strip()
-            if not stripped:
-                continue
-
-            # Mode 1: Newline-delimited JSON-RPC (standard MCP stdio 2024-11-05 / 2025-03-26)
-            if stripped.startswith(b"{") or stripped.startswith(b"["):
-                payload = json.loads(stripped.decode("utf-8"))
-                return payload, "line"
-
-            # Mode 2: Content-Length header framing
-            if stripped.lower().startswith(b"content-length:"):
-                content_length = int(stripped.split(b":", 1)[1].strip())
-                # Consume remaining headers up to empty separator line
-                while True:
-                    hdr = instream.readline()
-                    if not hdr or hdr in (b"\r\n", b"\n"):
-                        break
-                body = self._read_exact(instream, content_length)
-                if len(body) < content_length:
-                    return None
-                payload = json.loads(body.decode("utf-8"))
-                return payload, "content-length"
-
-            # Malformed non-JSON / non-header line: return JSON-RPC parse error in line mode
-            raise json.JSONDecodeError("Unrecognized frame prefix", stripped.decode("utf-8", "replace"), 0)
+        framing = "line"
+        if body.lower().startswith(b"content-length:"):
+            framing = "content-length"
+            length = body.split(b":", 1)[1].strip()
+            if not length.isdigit() or len(length) > 10 or not 0 < int(length) <= _MAX_FRAME:
+                raise _FrameError(framing, "Invalid Content-Length")
+            remaining = _MAX_HEADERS - len(line)
+            while remaining > 0:
+                header = instream.readline(remaining + 1)
+                remaining -= len(header)
+                if header in (b"\r\n", b"\n") and remaining >= 0:
+                    break
+                if not header or header.lower().startswith(b"content-length:") or b":" not in header:
+                    raise _FrameError(framing, "Invalid frame headers")
+            else:
+                raise _FrameError(framing, "Headers too large")
+            body = self._read_exact(instream, int(length))
+            if len(body) != int(length):
+                raise _FrameError(framing, "Truncated frame")
+        try:
+            return _decode_payload(body), framing
+        except (ValueError, RecursionError, OverflowError) as exc:
+            raise _FrameError(framing, "Invalid JSON or UTF-8") from exc
 
     def _write_frame(
         self,
@@ -806,14 +833,13 @@ class MCPServer:
         """Run blocking stdio event loop until stdin closes."""
         reader = instream if instream is not None else (self._stdin if self._stdin is not None else sys.stdin.buffer)
         writer = outstream if outstream is not None else (self._stdout if self._stdout is not None else sys.stdout.buffer)
-        last_framing = "line"
 
         while True:
             try:
                 frame = self._read_next_frame(reader)
-            except json.JSONDecodeError as exc:
+            except _FrameError as exc:
                 err = self._error(None, -32700, f"Parse error: {exc}")
-                self._write_frame(writer, err, last_framing)
+                self._write_frame(writer, err, exc.framing)
                 continue
             except KeyboardInterrupt:
                 break
@@ -822,10 +848,12 @@ class MCPServer:
                 break
 
             payload, framing = frame
-            last_framing = framing
-            response = self.handle_message(payload)
-            if response is not None:
-                self._write_frame(writer, response, framing)
+            try:
+                response = self.handle_message(payload)
+                if response is not None:
+                    self._write_frame(writer, response, framing)
+            except (TypeError, ValueError, RecursionError, OverflowError):
+                self._write_frame(writer, self._error(None, -32603, "Internal error"), framing)
 
     def serve_forever(self) -> None:
         """Alias for serve_stdio using configured streams."""
@@ -920,11 +948,21 @@ def run_mcp_http_server(
             if self.path.rstrip("/") not in {"", "/mcp"}:
                 self.send_error(404)
                 return
-            length = int(self.headers.get("Content-Length") or "0")
+            lengths = self.headers.get_all("Content-Length", [])
+            if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,10}", lengths[0]):
+                self.send_error(400)
+                return
+            length = int(lengths[0])
+            if length > _MAX_FRAME:
+                self.send_error(413)
+                return
             raw = self.rfile.read(length)
+            if len(raw) != length:
+                self.send_error(400)
+                return
             try:
-                payload = json.loads(raw.decode("utf-8"))
-            except ValueError as exc:
+                payload = _decode_payload(raw)
+            except (ValueError, RecursionError, OverflowError) as exc:
                 resp_obj: Any = mcp._error(None, -32700, f"Parse error: {exc}")
             else:
                 resp_obj = mcp.handle_message(payload)

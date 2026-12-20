@@ -248,6 +248,7 @@ class ChatGPTAdapter(BaseAgentAdapter):
         resolved_cwd = cwd or Path(session.project_dir).expanduser()
         mapped_effort = map_codex_effort(session.effort)
 
+        trust_flags = ["--trust"] if session.extra.get("codex_trust") is True else []
         if session.external_session_id:
             cmd: List[str] = [codex_bin, "exec"]
             if session.mode in {"auto", "accept-edits"}:
@@ -256,12 +257,12 @@ class ChatGPTAdapter(BaseAgentAdapter):
                 "resume",
                 "--json",
                 "--skip-git-repo-check",
-                "--trust",
+                *trust_flags,
             ])
             if session.model:
                 cmd.extend(["-m", session.model])
             cmd.extend(["-c", f'model_reasoning_effort="{mapped_effort}"'])
-            cmd.extend([session.external_session_id, prompt])
+            cmd.extend(["--", session.external_session_id, prompt])
             return cmd
 
         cmd = [
@@ -269,7 +270,7 @@ class ChatGPTAdapter(BaseAgentAdapter):
             "exec",
             "--json",
             "--skip-git-repo-check",
-            "--trust",
+            *trust_flags,
             "-C",
             str(resolved_cwd),
         ]
@@ -278,7 +279,7 @@ class ChatGPTAdapter(BaseAgentAdapter):
         if session.model:
             cmd.extend(["-m", session.model])
         cmd.extend(["-c", f'model_reasoning_effort="{mapped_effort}"'])
-        cmd.append(prompt)
+        cmd.extend(["--", prompt])
         return cmd
 
     def send(
@@ -360,21 +361,6 @@ class ChatGPTAdapter(BaseAgentAdapter):
                 text=True,
                 timeout=timeout_sec,
             )
-            # If user-spoken model alias was not recognized by Codex server, retry with Codex's configured flagship default
-            if proc.returncode != 0 and resolved_model:
-                err_probe = f"{proc.stdout}\n{proc.stderr}".lower()
-                if "model" in err_probe and ("not found" in err_probe or "invalid" in err_probe or "unsupported" in err_probe or "does not exist" in err_probe):
-                    _, fallback_label = _resolve_codex_model_slug(None)
-                    fallback_sess = SessionConfig(**{**session.__dict__, "model": None})
-                    proc = subprocess.run(
-                        self.build_command(codex_bin, fallback_sess, prompt, cwd=cwd),
-                        cwd=str(cwd),
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        text=True,
-                        timeout=timeout_sec,
-                    )
-                    display_model = f"{fallback_label} (fallback from {session.model})"
         except subprocess.TimeoutExpired:
             return AdapterResult(
                 ok=False,
@@ -408,13 +394,13 @@ class ChatGPTAdapter(BaseAgentAdapter):
         )
         combined_err = f"{parsed_err or ''}\n{proc.stderr or ''}\n{proc.stdout or ''}".strip()
 
-        if (proc.returncode != 0 or parsed_err) and not reply_text:
+        if proc.returncode != 0 or (parsed_err and not reply_text):
             lowered = combined_err.lower()
             is_auth_issue = any(
                 kw in lowered
                 for kw in ("login", "not logged in", "unauthorized", "401", "api key", "authentication")
             )
-            if is_auth_issue and api_key:
+            if not proc.returncode and is_auth_issue and api_key:
                 return self._send_openai_rest(session, prompt, cwd, history, timeout_sec, api_key, start_ts)
             if is_auth_issue:
                 return self._build_unconfigured_guidance(

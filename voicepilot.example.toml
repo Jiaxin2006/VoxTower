@@ -91,6 +91,8 @@ mode = "accept-edits"
 [projects.algorithm]
 path = "~/Projects/quant-research"
 agent = "chatgpt"
+# Set true only to persist Codex project trust for this directory and future chats.
+codex_trust = false
 model = "gpt-5.2-codex"
 effort = "xhigh"
 mode = "plan"

@@ -211,6 +211,9 @@ def _parse_session_entry(
     known_keys = {"provider", "agent", "project_dir", "path", "model", "effort", "mode"}
     extra = {k: v for k, v in raw.items() if k not in known_keys}
 
+    if provider == Provider.CHATGPT:
+        extra["codex_trust"] = raw.get("codex_trust") is True
+
     return SessionConfig(
         name=name,
         provider=provider,

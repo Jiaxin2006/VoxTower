@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 from voicepilot.models import (
+    AdapterResult,
     EffortLevel,
     EventType,
     InboxItem,
@@ -257,6 +258,8 @@ class StateStore:
                         ext_id = existing.external_session_id
 
                     merged_extra = {**existing.extra, **(config.extra or {})}
+                    if target_changed and "codex_trust" not in config.extra:
+                        merged_extra.pop("codex_trust", None)
                     conn.execute(
                         """
                         UPDATE sessions
@@ -377,7 +380,10 @@ class StateStore:
                 )
 
                 new_ext_id = current.external_session_id
-                if reset_external_session or new_provider != current.provider:
+                if new_provider != current.provider or new_project_dir != current.project_dir:
+                    current.extra.pop("codex_trust", None)
+                    new_ext_id = None
+                if reset_external_session:
                     new_ext_id = None
 
                 now = _utc_now()
@@ -390,6 +396,7 @@ class StateStore:
                         effort = ?,
                         mode = ?,
                         external_session_id = ?,
+                        extra_json = ?,
                         updated_at = ?
                     WHERE name = ?
                     """,
@@ -400,6 +407,7 @@ class StateStore:
                         new_effort.value,
                         new_mode,
                         new_ext_id,
+                        json.dumps(current.extra, ensure_ascii=False),
                         now,
                         name,
                     ),
@@ -568,6 +576,67 @@ class StateStore:
     # Strict FIFO Voice Inbox Queue
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _insert_inbox(
+        conn: sqlite3.Connection, session_name: str, provider: Provider,
+        project_dir: str, event: EventType, summary: str, output: str,
+        model: Optional[str], effort: Optional[str], now: str,
+    ) -> InboxItem:
+        cursor = conn.execute(
+            """INSERT INTO inbox_queue (
+                session_name, provider, project_dir, event_type, spoken_summary,
+                raw_output, status, model_used, effort_used, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (session_name, provider.value, project_dir, event.value, summary, output,
+             InboxStatus.PENDING.value, model, effort, now),
+        )
+        row = conn.execute("SELECT * FROM inbox_queue WHERE id = ?", (cursor.lastrowid,)).fetchone()
+        return StateStore._row_to_inbox(row)
+
+    def complete_turn(self, session: SessionConfig, result: AdapterResult) -> InboxItem:
+        """Commit the reply, runtime state and durable FIFO ID together."""
+        if not result.ok:
+            event, status = EventType.ERROR, SessionStatus.ERROR
+        elif result.requires_approval:
+            event, status = EventType.APPROVAL_NEEDED, SessionStatus.WAITING_APPROVAL
+        else:
+            event, status = EventType.REPLY, SessionStatus.IDLE
+        model = result.model_used or session.model
+        effort = result.effort_used or session.effort.value
+        summary = (result.spoken_summary or "").strip() or (
+            "任务已完成。" if result.ok else f"执行失败：{result.error or '未知错误'}"
+        )
+        output = result.raw_text or result.error or summary
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                now = _utc_now()
+                conn.execute(
+                    """INSERT INTO turns (session_name, role, content, model, effort, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (session.name, "assistant" if result.ok else "error", output, model, effort, now),
+                )
+                # Never attach an old provider's resume ID to a retargeted session.
+                conn.execute(
+                    """UPDATE sessions SET status=?, external_session_id=COALESCE(?, external_session_id),
+                       last_error=?, updated_at=? WHERE name=? AND provider=? AND project_dir=?""",
+                    (status.value, result.external_session_id, None if result.ok else result.error,
+                     now, session.name, session.provider.value, session.project_dir),
+                )
+                item = self._insert_inbox(
+                    conn, session.name, session.provider, session.project_dir,
+                    event, summary, output, model, effort, now,
+                )
+                conn.execute("COMMIT")
+                return item
+            except Exception:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+            finally:
+                self._close_if_ephemeral(conn)
+
     def enqueue_inbox(
         self,
         session_name: str,
@@ -601,34 +670,12 @@ class StateStore:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE;")
-                cursor = conn.execute(
-                    """
-                    INSERT INTO inbox_queue (
-                        session_name, provider, project_dir, event_type,
-                        spoken_summary, raw_output, status,
-                        model_used, effort_used, created_at, handled_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
-                    """,
-                    (
-                        session_name,
-                        norm_provider.value,
-                        norm_dir,
-                        norm_event.value,
-                        spoken_summary,
-                        raw_output,
-                        InboxStatus.PENDING.value,
-                        model_used,
-                        norm_effort,
-                        now,
-                    ),
+                item = self._insert_inbox(
+                    conn, session_name, norm_provider, norm_dir, norm_event,
+                    spoken_summary, raw_output, model_used, norm_effort, now,
                 )
-                item_id = int(cursor.lastrowid)
-                row = conn.execute(
-                    "SELECT * FROM inbox_queue WHERE id = ?",
-                    (item_id,),
-                ).fetchone()
                 conn.execute("COMMIT;")
-                return self._row_to_inbox(row)
+                return item
             except Exception:
                 if conn.in_transaction:
                     conn.execute("ROLLBACK;")

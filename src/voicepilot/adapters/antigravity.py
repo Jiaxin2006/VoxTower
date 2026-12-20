@@ -24,21 +24,6 @@ _VALID_AGY_MODES = {"accept-edits", "auto", "plan"}
 _TEXT_KEYS = ("response", "result", "text", "content", "message", "output")
 _CONV_ID_KEYS = ("conversationId", "conversation_id", "session_id", "sessionId", "id")
 
-_SANDBOX_OR_IPC_HINTS = (
-    "operation not permitted",
-    "permission denied",
-    "sandbox",
-    "eperm",
-    "eacces",
-    "connection refused",
-    "failed to connect",
-    "econnrefused",
-    "language_server",
-    "socket",
-    "mach port",
-    "bootstrap_look_up",
-)
-
 
 def find_agy_binary() -> Optional[str]:
     """Locate the `agy` CLI executable via PATH or standard user install paths."""
@@ -348,10 +333,9 @@ class AntigravityAdapter(BaseAgentAdapter):
                 **{**session.__dict__, "external_session_id": None}
             )
 
-        def _run_agy(sess_cfg: SessionConfig, p_text: str) -> subprocess.CompletedProcess[str]:
-            c = self.build_command(agy_bin, sess_cfg, p_text)
-            return subprocess.run(
-                c,
+        try:
+            proc = subprocess.run(
+                self.build_command(agy_bin, effective_session, injected_prompt),
                 cwd=str(cwd),
                 env=child_env,
                 stdin=subprocess.DEVNULL,
@@ -359,23 +343,6 @@ class AntigravityAdapter(BaseAgentAdapter):
                 text=True,
                 timeout=timeout_sec,
             )
-
-        try:
-            proc = _run_agy(effective_session, injected_prompt)
-            # Retry once if --model alias (e.g. 'neon'/'carbon') or --resume ID was rejected by CLI
-            if proc.returncode != 0:
-                err_low = f"{proc.stderr}\n{proc.stdout}".lower()
-                if effective_session.model and ("model" in err_low or "unknown" in err_low or "invalid" in err_low or "not found" in err_low):
-                    alias_map = {"neon": "pro", "carbon": "pro", "hydrogen": "flash"}
-                    mapped = alias_map.get(effective_session.model.lower())
-                    retry_sess = SessionConfig(**{**effective_session.__dict__, "model": mapped})
-                    proc = _run_agy(retry_sess, injected_prompt)
-                    if proc.returncode != 0 and mapped is not None:
-                        retry_sess2 = SessionConfig(**{**effective_session.__dict__, "model": None})
-                        proc = _run_agy(retry_sess2, injected_prompt)
-                elif effective_session.external_session_id and ("conversation" in err_low or "resume" in err_low or "not found" in err_low):
-                    retry_sess = SessionConfig(**{**effective_session.__dict__, "external_session_id": None})
-                    proc = _run_agy(retry_sess, injected_prompt)
         except subprocess.TimeoutExpired:
             return AdapterResult(
                 ok=False,
@@ -414,22 +381,7 @@ class AntigravityAdapter(BaseAgentAdapter):
 
         reply_text, parsed_conv_id, parsed_meta = parse_agy_output(proc.stdout)
         conv_id = parsed_conv_id or session.external_session_id
-        combined_err = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
-
-        if proc.returncode != 0 and not reply_text:
-            lowered_err = combined_err.lower()
-            is_sandbox_or_ipc = any(hint in lowered_err for hint in _SANDBOX_OR_IPC_HINTS)
-            if gemini_key and is_sandbox_or_ipc and session.extra.get("use_api_key"):
-                return self._send_gemini_rest(
-                    session,
-                    prompt,
-                    cwd,
-                    history,
-                    timeout_sec,
-                    gemini_key,
-                    start_ts,
-                    fallback_reason=f"agy_exit_{proc.returncode}",
-                )
+        if proc.returncode != 0:
             err_detail = (proc.stderr or proc.stdout or f"agy exited with code {proc.returncode}").strip()
             return AdapterResult(
                 ok=False,

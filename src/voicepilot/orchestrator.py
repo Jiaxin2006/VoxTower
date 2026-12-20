@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections import deque
 import concurrent.futures
+from itertools import count
 from concurrent.futures import Future, ThreadPoolExecutor
 import json
 import os
@@ -146,7 +148,10 @@ class VoicePilotOrchestrator:
         self._futures: Dict[str, Future[InboxItem]] = {}
         self._all_futures: List[Future[InboxItem]] = []
         self._futures_lock = threading.Lock()
-        self._enqueue_lock = threading.Lock()
+        self._queues: Dict[str, deque[Tuple[Future[InboxItem], str, int]]] = {}
+        self._completion_order = threading.Condition()
+        self._tickets = count()
+        self._next_commit = 0
         self._callbacks: List[Callable[[InboxItem], None]] = []
 
     def add_inbox_listener(self, callback: Callable[[InboxItem], None]) -> None:
@@ -276,6 +281,8 @@ class VoicePilotOrchestrator:
             else None
         )
         merged_extra = dict(existing.extra) if existing else {}
+        if existing and (existing.provider != norm_provider or existing.project_dir != norm_dir):
+            merged_extra.pop("codex_trust", None)
         if extra:
             merged_extra.update(extra)
 
@@ -353,27 +360,13 @@ class VoicePilotOrchestrator:
             raise ValueError("Dispatch prompt cannot be empty.")
 
         canonical_name = session.name
-        self.store.record_turn(
-            canonical_name,
-            "user",
-            clean_prompt,
-            model=session.model,
-            effort=session.effort.value,
-        )
-        self.store.update_session_runtime(
-            canonical_name,
-            status=SessionStatus.RUNNING,
-            clear_error=True,
-        )
-
-        future: Future[InboxItem] = self._executor.submit(
-            self._run_turn,
-            canonical_name,
-            clean_prompt,
-            timeout_sec,
-        )
-
+        future: Future[InboxItem] = Future()
         with self._futures_lock:
+            # One drain worker per active session. Backlogs consume no extra workers.
+            if canonical_name not in self._queues:
+                self._executor.submit(self._drain_session, canonical_name)
+                self._queues[canonical_name] = deque()
+            self._queues[canonical_name].append((future, clean_prompt, timeout_sec))
             self._futures[canonical_name] = future
             self._all_futures = [f for f in self._all_futures if not f.done()]
             self._all_futures.append(future)
@@ -381,6 +374,22 @@ class VoicePilotOrchestrator:
         if wait:
             return future.result(timeout=timeout_sec + 30)
         return future
+
+    def _drain_session(self, name: str) -> None:
+        while True:
+            with self._futures_lock:
+                if not self._queues[name]:
+                    del self._queues[name]
+                    return
+                future, prompt, timeout = self._queues[name].popleft()
+            if not future.set_running_or_notify_cancel():
+                continue
+            try:
+                item = self._run_turn(name, prompt, timeout)
+            except Exception as exc:
+                future.set_exception(exc)
+            else:
+                future.set_result(item)
 
     def _run_turn(
         self,
@@ -393,18 +402,16 @@ class VoicePilotOrchestrator:
             raise KeyError(f"Session '{session_name}' disappeared during execution.")
 
         history = self.store.get_turns(session_name, limit=16)
-        # Avoid duplicating the current prompt in history if record_turn just appended it
-        if history and history[-1].get("role") == "user" and history[-1].get("content") == prompt:
-            prior_history = history[:-1]
-        else:
-            prior_history = history
+        self.store.record_turn(session_name, "user", prompt, model=session.model,
+                               effort=session.effort.value)
+        self.store.update_session_runtime(session_name, status=SessionStatus.RUNNING, clear_error=True)
 
         try:
             adapter = get_adapter(session.provider)
             res = adapter.send(
                 session,
                 prompt,
-                history=prior_history,
+                history=history,
                 timeout_sec=timeout_sec,
             )
         except Exception as exc:
@@ -417,58 +424,17 @@ class VoicePilotOrchestrator:
                 effort_used=session.effort.value,
             )
 
-        latest_session = self.store.get_session(session_name) or session
-        model_used = res.model_used or latest_session.model
-        effort_used = res.effort_used or latest_session.effort.value
-
-        turn_role = "assistant" if res.ok else "error"
-        turn_content = res.raw_text or res.error or res.spoken_summary or ""
-        self.store.record_turn(
-            session_name,
-            turn_role,
-            turn_content,
-            model=model_used,
-            effort=effort_used,
-        )
-
-        if not res.ok:
-            event_type = EventType.ERROR
-            new_status = SessionStatus.ERROR
-        elif res.requires_approval:
-            event_type = EventType.APPROVAL_NEEDED
-            new_status = SessionStatus.WAITING_APPROVAL
-        else:
-            event_type = EventType.REPLY
-            new_status = SessionStatus.IDLE
-
-        spoken_summary = (res.spoken_summary or "").strip()
-        if not spoken_summary:
-            spoken_summary = (
-                f"执行失败：{res.error or '未知错误'}"
-                if not res.ok
-                else "任务已完成。"
-            )
-        raw_output = res.raw_text or res.error or spoken_summary
-
-        # Atomic completion commit so inbox insertion strictly matches finish order (FIFO)
-        with self._enqueue_lock:
-            self.store.update_session_runtime(
-                session_name,
-                status=new_status,
-                external_session_id=res.external_session_id,
-                last_error=res.error if not res.ok else None,
-                clear_error=res.ok,
-            )
-            item = self.store.enqueue_inbox(
-                session_name=session_name,
-                provider=latest_session.provider,
-                project_dir=latest_session.project_dir,
-                event_type=event_type,
-                spoken_summary=spoken_summary,
-                raw_output=raw_output,
-                model_used=model_used,
-                effort_used=effort_used,
-            )
+        # Sequence at the adapter boundary, before any further database access.
+        # The inbox AUTOINCREMENT id persists this order across restarts.
+        ticket = next(self._tickets)
+        with self._completion_order:
+            self._completion_order.wait_for(lambda: ticket == self._next_commit)
+        try:
+            item = self.store.complete_turn(session, res)
+        finally:
+            with self._completion_order:
+                self._next_commit += 1
+                self._completion_order.notify_all()
 
         for cb in list(self._callbacks):
             try:
@@ -579,13 +545,6 @@ class VoicePilotOrchestrator:
         known_session_names: List[str],
     ) -> List[str]:
         """Split a multi-intent spoken utterance into ordered action clauses."""
-        # Step 1: Always split on explicit semicolons (; or ；)
-        semi_parts = [
-            re.sub(r"^\s*(?:then|然后|接着|顺便|另外)\s+", "", p.strip(), flags=re.IGNORECASE)
-            for p in re.split(r"[；;]+", utterance)
-            if p.strip()
-        ]
-
         clauses: List[str] = []
         known_low = {n.lower() for n in known_session_names}
 
@@ -611,19 +570,34 @@ class VoicePilotOrchestrator:
                     return True
             return False
 
-        # Step 2: Within each semicolon segment, split on spoken connectors when followed by a command
-        for part in semi_parts:
-            cursor = 0
-            for match in _CONNECTOR_RE.finditer(part):
-                remainder = part[match.end() :]
-                if _looks_like_new_command(remainder):
-                    left = part[cursor : match.start()].strip(" ，,。")
-                    if left:
-                        clauses.append(left)
-                    cursor = match.end()
-            tail_seg = part[cursor:].strip()
-            if tail_seg:
-                clauses.append(tail_seg)
+        # Preserve command text such as "echo a;b" and quoted examples.
+        separators = re.compile(r"""\x5c.|["'`“”‘’]|[；;]+|""" + _CONNECTOR_RE.pattern, re.I)
+        quote = None
+        cursor = 0
+        for match in separators.finditer(utterance):
+            token = match.group()
+            if quote:
+                if token == quote:
+                    quote = None
+                continue
+            if token.startswith("\\"):
+                continue
+            if token in ('"', "'", "`", "“", "‘"):
+                if token == "'" and match.start() and utterance[match.start() - 1].isalnum():
+                    continue
+                quote = {"“": "”", "‘": "’"}.get(token, token)
+                continue
+            left = utterance[cursor:match.start()].strip(" ，,。")
+            tail = re.sub(r"^\s*(?:then\b|然后|接着|顺便|另外)?[，,\s]*", "",
+                          utterance[match.end():], flags=re.I)
+            head = re.split(r"[；;]", tail, maxsplit=1)[0].strip()
+            navigation = re.fullmatch(
+                r"(?:请)?(?:下一条|下一个|念下一条|读下一条|跳过|跳过当前|next|skip)", left, re.I
+            )
+            if left and tail and (navigation or _looks_like_new_command(head)):
+                clauses.append(left)
+                cursor = len(utterance) - len(tail)
+        clauses.append(utterance[cursor:].strip())
 
         return [c for c in clauses if c]
 
@@ -631,7 +605,7 @@ class VoicePilotOrchestrator:
         """Parse a single- or multi-clause Chinese/English spoken utterance into RouteCommands."""
         text = (utterance or "").strip()
         if not text:
-            return [RouteCommand(action=ActionType.NEXT)]
+            return []
 
         sessions = self.store.list_sessions()
         # Sort longest name first so `api-v2` matches before `api`
@@ -643,13 +617,18 @@ class VoicePilotOrchestrator:
         commands: List[RouteCommand] = []
         last_target: Optional[str] = None
 
+        after_navigation = False
         for clause in clauses:
             cmd = self._parse_single_clause(
                 clause,
                 known_names=known_names,
                 name_lookup=name_lookup,
                 last_target=last_target,
+                after_navigation=after_navigation,
             )
+            if cmd.action in (ActionType.NEXT, ActionType.SKIP):
+                after_navigation = True
+                last_target = None
             if cmd.target_session:
                 last_target = cmd.target_session
             commands.append(cmd)
@@ -663,6 +642,7 @@ class VoicePilotOrchestrator:
         known_names: List[str],
         name_lookup: Dict[str, str],
         last_target: Optional[str],
+        after_navigation: bool = False,
     ) -> RouteCommand:
         clean = re.sub(
             r"^(?:顺便|另外|然后|接着|还有|同时|并且|再帮我|顺带)[，,\s]*",
@@ -777,20 +757,14 @@ class VoicePilotOrchestrator:
         if send_cmd is not None:
             return send_cmd
 
-        # 5. Optional LLM Router fallback when enabled and deterministic match is untargeted
-        reading_item = self.store.get_current_reading()
-        if self.settings.use_llm_router and reading_item is None:
+        # Navigation is executed later. Never guess the future reading target.
+        if after_navigation or self.store.get_current_reading() is not None:
+            return RouteCommand(action=ActionType.REPLY_CURRENT, prompt=clean)
+
+        if self.settings.use_llm_router:
             llm_cmd = self._llm_parse_voice_command(clean, known_names)
             if llm_cmd is not None:
                 return llm_cmd
-
-        # 6. Contextual reply to currently active READING inbox item (or sole registered session)
-        if reading_item is not None:
-            return RouteCommand(
-                action=ActionType.REPLY_CURRENT,
-                target_session=reading_item.session_name,
-                prompt=clean,
-            )
 
         if len(known_names) == 1:
             return RouteCommand(
@@ -799,11 +773,6 @@ class VoicePilotOrchestrator:
                 prompt=clean,
                 note="Routed to sole registered session",
             )
-
-        if self.settings.use_llm_router:
-            llm_cmd = self._llm_parse_voice_command(clean, known_names)
-            if llm_cmd is not None:
-                return llm_cmd
 
         return RouteCommand(
             action=ActionType.REPLY_CURRENT,
@@ -1085,7 +1054,7 @@ class VoicePilotOrchestrator:
             esc = re.escape(canonical)
             patterns = [
                 rf"^@{esc}(?:[:：，,\s]+)(?P<prompt>.+)$",
-                rf"^(?:请|帮我)?(?:告诉|让|叫|通知|吩咐)\s*{esc}(?:[:：，,\s]+|\s*)(?P<prompt>.+)$",
+                rf"^(?:请|帮我)?(?:告诉|让|叫|通知|吩咐)\s*{esc}(?![A-Za-z0-9_.-])[:：，,\s]*(?P<prompt>.+)$",
                 rf"^(?:请|帮我)?给\s*{esc}\s*(?:发消息|发送消息|发指令|发送|发|说)[:：，,\s]*(?P<prompt>.+)$",
                 rf"^(?:请|帮我)?对\s*{esc}\s*说[:：，,\s]*(?P<prompt>.+)$",
                 rf"^(?:请|帮我)?(?:向|往)\s*{esc}\s*(?:发送|发)[:：，,\s]*(?P<prompt>.+)$",
@@ -1110,7 +1079,7 @@ class VoicePilotOrchestrator:
             r"^@(?P<sess>[A-Za-z0-9_.-]+)[:：，,\s]+(?P<prompt>.+)$",
             r"^(?:请|帮我)?给\s*(?P<sess>[A-Za-z0-9_\u4e00-\u9fff.-]+?)\s*(?:发消息|发送消息|发指令|发)[:：，,\s]*(?P<prompt>.+)$",
             r"^(?:请|帮我)?对\s*(?P<sess>[A-Za-z0-9_\u4e00-\u9fff.-]+?)\s*说[:：，,\s]*(?P<prompt>.+)$",
-            r"^(?:请|帮我)?(?:告诉|让)\s*(?P<sess>[A-Za-z0-9_.-]+)[:：，,\s]+(?P<prompt>.+)$",
+            r"^(?:请|帮我)?(?:告诉|让|叫|通知|吩咐)\s*(?P<sess>[A-Za-z0-9_.-]+)(?:[:：，,\s]+|(?=[\u4e00-\u9fff]))(?P<prompt>.+)$",
             r"^tell\s+(?P<sess>[A-Za-z0-9_.-]+)\s+to\s+(?P<prompt>.+)$",
             r"^send(?:\s+to)?\s+(?P<sess>[A-Za-z0-9_.-]+)\s*[:：]\s*(?P<prompt>.+)$",
         ]
@@ -1405,6 +1374,10 @@ class VoicePilotOrchestrator:
             }
 
         if cmd.action in (ActionType.SEND, ActionType.REPLY_CURRENT):
+            if cmd.action == ActionType.REPLY_CURRENT:
+                current = self.store.get_current_reading()
+                if current:
+                    cmd.target_session = current.session_name
             if not cmd.target_session:
                 msg = (
                     "当前没有正在播报的消息，无法确定回复对象。"
