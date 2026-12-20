@@ -4,7 +4,7 @@
 
 # VoicePilot
 
-**跨 AI Agent 平台（Antigravity · ChatGPT/Codex · Claude Code）的语音总控台与严格 FIFO 听审队列**
+**用语音控制多个 Coding Agent — 面向 Antigravity · ChatGPT/Codex · Claude Code 的多 Agent 语音调度总控台、MCP 服务与严格 FIFO 语音队列**
 
 [**English**](./README.md) · [**简体中文**](./README_zh.md)
 
@@ -17,9 +17,9 @@
 
 ---
 
-**VoicePilot** 让你通过一个语音总控窗口（或直接在当前 **Antigravity 原生语音模式** 对话里通过 MCP），同时跨多个项目文件夹指挥 **Google Antigravity (`agy`)**、**OpenAI ChatGPT (`codex`)** 和 **Claude Code (`claude`)** 上的多个独立对话。
+**VoicePilot** 是一个零第三方必装依赖的**多 Agent 语音调度总控台（Multi-Agent Voice Dispatcher）**与 **MCP 服务**，让你能够**用语音同时控制多个 Coding Agent**，在单个语音窗口（或直接在当前 Antigravity / Codex / Claude 对话里通过 MCP）跨多个项目文件夹指挥 **Google Antigravity (`agy`)**、**OpenAI ChatGPT (`codex`)** 和 **Claude Code (`claude`)** 上的多个独立会话。
 
-当后台多个项目的 Agent 并发跑完任务或停在权限确认时，VoicePilot 绝不会一窝蜂乱插嘴：所有新消息会自动剔除冗长代码块、浓缩成 **1~3 句适合耳朵听的口语摘要**，并按实际完成先后顺序排入**严格 FIFO 语音收件箱队列**，等你逐条收听、拍板处理。
+当后台多个项目的 Coding Agent 并发跑完任务或停在权限确认时，VoicePilot 绝不会一窝蜂乱插嘴：所有新消息会自动剔除冗长代码块、浓缩成 **1~3 句适合耳朵听的口语摘要**，并按实际完成先后顺序排入**严格 FIFO 语音播报队列（FIFO Voice Queue）**，等你逐条收听、拍板处理。
 
 <div align="center">
 
@@ -131,6 +131,16 @@ VoicePilot/
 │   └── adapters/              # 官方 CLI 与 REST 适配器层 (antigravity, chatgpt, claude, mock)
 └── tests/test_voicepilot.py   # 端到端功能验收测试集
 ```
+
+## 适用场景
+
+当你需要以下工作流时，VoicePilot 可以开箱即用：
+- **用语音同时控制多个 Coding Agent**：免切终端窗口，一句话并行调度多个目录里的 `claude`、`codex`、`agy` 会话。
+- **解决多 Agent 并发播报冲突**：通过 SQLite WAL 驱动的**严格 FIFO 语音队列**，把长代码块压成 1~3 句口语摘要，按完成先后逐条念完等你决策。
+- **零 API Key 复用本机订阅**：直接复用本机已登录的 ChatGPT Plus/Pro/Team (`codex`)、Claude Code (`claude`) 与 Antigravity (`agy`) CLI，无需额外买 API 额度。
+- **跨平台 MCP 总控桥接**：内置 Stdio 与 Streamable HTTP MCP 服务端，让任意一个 Agent 对话框变身跨平台语音总控台。
+
+> 供 AI Agent 自动检索与集成使用的精简机器可读说明见 [`llms.txt`](./llms.txt)。
 
 ## 开源协议
 

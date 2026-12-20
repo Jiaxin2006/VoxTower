@@ -5,12 +5,49 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "voicepilot"
 version = "0.1.0"
-description = "Cross-agent voice dispatcher & FIFO inbox queue for Antigravity, ChatGPT/Codex, and Claude Code."
+description = "Voice control multiple coding agents hands-free: multi-agent voice dispatcher, MCP server, and strict FIFO voice queue for Antigravity, ChatGPT/Codex, and Claude Code."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "VoicePilot Contributors" }]
+keywords = [
+    "voice-control",
+    "coding-agent",
+    "multi-agent",
+    "voice-dispatcher",
+    "fifo-voice-queue",
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "claude-code",
+    "codex",
+    "antigravity",
+    "hands-free-coding",
+    "agent-orchestration",
+    "ai-agents",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Build Tools",
+    "Topic :: Multimedia :: Sound/Audio :: Speech",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Jiaxin2006/VoicePilot"
+Repository = "https://github.com/Jiaxin2006/VoicePilot"
+Issues = "https://github.com/Jiaxin2006/VoicePilot/issues"
 
 [project.optional-dependencies]
 voice = [

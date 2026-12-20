@@ -4,7 +4,7 @@
 
 # VoicePilot
 
-**Cross-Agent Voice Dispatcher & Strict FIFO Audio Inbox for Antigravity, ChatGPT/Codex, and Claude Code**
+**Voice Control Multiple Coding Agents Hands-Free — Multi-Agent Voice Dispatcher, MCP Server & Strict FIFO Voice Queue for Antigravity, ChatGPT/Codex, and Claude Code**
 
 [**English**](./README.md) · [**简体中文**](./README_zh.md)
 
@@ -17,9 +17,9 @@
 
 ---
 
-**VoicePilot** lets you command multiple coding conversations across different project folders and different AI agent platforms (**Google Antigravity `agy`**, **OpenAI ChatGPT / `codex`**, and **Anthropic Claude Code `claude`**) hands-free from a single voice console—or directly inside your active Antigravity Voice Mode session via MCP.
+**VoicePilot** is a zero-dependency **multi-agent voice dispatcher** and **MCP server** that lets you **voice control multiple coding agents** across different project folders and AI agent platforms (**Google Antigravity `agy`**, **OpenAI ChatGPT / `codex`**, and **Anthropic Claude Code `claude`**) hands-free from a single voice console—or directly inside your active Antigravity, Codex, or Claude session via MCP.
 
-When background agents finish tasks or hit permission prompts concurrently, VoicePilot never talks over you: replies are condensed into concise spoken summaries and queued in **strict arrival-order FIFO**, ready for you to hear and act on one by one.
+When background coding agents finish tasks or hit permission prompts concurrently, VoicePilot never talks over you: replies are condensed into concise spoken summaries and queued in a **strict arrival-order FIFO voice queue**, ready for you to hear and act on one by one.
 
 <div align="center">
 
@@ -130,6 +130,16 @@ VoicePilot/
 │   └── adapters/              # Official CLI & REST adapters (antigravity, chatgpt, claude, mock)
 └── tests/test_voicepilot.py   # End-to-end acceptance test suite
 ```
+
+## When to Use VoicePilot
+
+VoicePilot is built for developers and AI agent workflows looking to:
+- **Voice control multiple coding agents** (`claude`, `codex`, `agy`) simultaneously across different repositories without switching terminal tabs.
+- **Prevent overlapping TTS chaos** via a **strict FIFO voice queue** (SQLite WAL backed) that summarizes code-heavy outputs into 1–3 spoken sentences and reads them one at a time.
+- **Orchestrate cross-platform agents with zero API keys** by reusing already-authenticated local CLIs and existing ChatGPT Plus/Pro/Team, Claude, and Antigravity subscriptions.
+- **Bridge Antigravity, ChatGPT/Codex, and Claude Code over MCP** (Stdio & Streamable HTTP) so any single agent can act as the master voice dispatcher.
+
+> For AI agents and automated tooling, see [`llms.txt`](./llms.txt) for a concise machine-readable overview.
 
 ## License
 
