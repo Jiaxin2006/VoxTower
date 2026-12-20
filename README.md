@@ -1,0 +1,130 @@
+<div align="center">
+
+<img src="./antigravity-plugin/assets/logo.svg" width="92" alt="VoicePilot Logo" />
+
+# VoicePilot
+
+**Cross-Agent Voice Dispatcher & Strict FIFO Audio Inbox for Antigravity, ChatGPT/Codex, and Claude Code**
+
+[**English**](./README.md) · [**简体中文**](./README_zh.md)
+
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](./pyproject.toml)
+[![Zero Core Dependencies](https://img.shields.io/badge/Dependencies-Zero%20Core-10B981)](./pyproject.toml)
+[![MCP Compatible](https://img.shields.io/badge/MCP-Stdio%202.0-818CF8)](./src/voicepilot/mcp_server.py)
+[![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B)](./LICENSE)
+
+</div>
+
+---
+
+**VoicePilot** lets you command multiple coding conversations across different project folders and different AI agent platforms (**Google Antigravity `agy`**, **OpenAI ChatGPT / `codex`**, and **Anthropic Claude Code `claude`**) hands-free from a single voice console—or directly inside your active Antigravity Voice Mode session via MCP.
+
+When background agents finish tasks or hit permission prompts concurrently, VoicePilot never talks over you: replies are condensed into concise spoken summaries and queued in **strict arrival-order FIFO**, ready for you to hear and act on one by one.
+
+<div align="center">
+
+![VoicePilot Terminal Demo](./assets/demo.gif)
+
+*[Watch HD Demo Video (`assets/demo.mp4`)](./assets/demo.mp4)*
+
+</div>
+
+---
+
+## Key Features
+
+- **Zero API Keys Required (Reuse Existing Subscriptions)**: Automatically detects and reuses your already-authenticated local CLIs (`agy`, `codex` signed in with ChatGPT Plus/Pro/Team, and `claude`), with optional REST fallbacks (`GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`).
+- **Auto-Discovery & Zero-Mount New Conversations**:
+  - Run `./voicepilot sync` (or automatic startup sync) to discover and take over active Antigravity, ChatGPT/Codex, and Claude Code sessions on your machine.
+  - Open brand-new conversations in any local folder by speaking naturally—no manual path registration required.
+- **Natural-Language Model & Thinking Effort Control**: Switch models (`neon`, `carbon`, `hydrogen`, `o3`, `gpt-5`, `opus`, `sonnet`) and thinking effort (`none`, `low`, `medium`, `high`, `xhigh`, `max`) dynamically mid-workflow using plain speech.
+- **Strict FIFO Voice Inbox Queue**: Backed by SQLite WAL. Out-of-order concurrent completions queue cleanly in arrival order, stripping noisy code blocks into 1–3 sentence ear-friendly summaries while preserving trailing approval questions.
+- **Dual Master-Console Modes**:
+  1. **Standalone Terminal Voice Console** (`./voicepilot console`) with built-in zero-key local TTS (macOS `say`, Linux `spd-say`/`espeak`, Windows `System.Speech`, or optional `edge-tts` / `faster-whisper`).
+  2. **Native Antigravity / Claude MCP Plugin** (`./voicepilot mcp` & `antigravity-plugin/`) so your primary agent window acts directly as the cross-platform voice commander.
+
+---
+
+## Quick Start (Zero-Install)
+
+```bash
+git clone https://github.com/Jiaxin2006/VoicePilot.git
+cd VoicePilot
+
+# 1. Check local Antigravity / ChatGPT / Claude subscription readiness
+./voicepilot doctor
+
+# 2. Auto-discover & take over existing local sessions
+./voicepilot sync
+
+# 3. Run an interactive 10-second multi-project FIFO voice demo
+./voicepilot demo
+
+# 4. Launch the live VoicePilot console
+./voicepilot console
+```
+
+> **Tip — Reuse your ChatGPT Plus/Pro/Team subscription with zero API billing:**
+> ```bash
+> npm install -g @openai/codex && codex login
+> ```
+> Choose **Sign in with ChatGPT** once in your browser. VoicePilot will immediately detect `Logged in using ChatGPT`.
+
+---
+
+## Turn Your Antigravity Window into the Master Console
+
+Install the bundled Antigravity plugin (includes both the `voicepilot-mcp` server and the `voicepilot` orchestration skill):
+
+```bash
+./voicepilot install-plugin
+```
+
+Or register the standalone stdio MCP server directly:
+
+```bash
+agy mcp add voicepilot -- python3 /path/to/VoicePilot/voicepilot mcp
+```
+
+Once connected, open **Voice Mode** in Antigravity and speak naturally:
+- *"Open a new ChatGPT conversation in `api-gateway` with model `o3` and `xhigh` thinking effort to debug connection pool timeouts."*
+- *"Switch `ml-paper` to `neon` with high thinking effort and summarize the ablation table."*
+- *"Read the next message in the inbox queue."*
+
+---
+
+## Natural Voice & Text Commands
+
+VoicePilot parses single- or multi-clause commands in both English and Chinese:
+
+| Intent | Natural Command Examples |
+| :--- | :--- |
+| **Auto-takeover active sessions** | `sync` / `"接管所有会话"` |
+| **Open a new conversation** | `"在 api-gateway 开个新的 ChatGPT 对话，模型用 o3，思考强度调到极高，排查超时"` |
+| **Dispatch to a project** | `tell api-gateway to run unit tests` / `"让 ml-paper 检查预处理脚本"` |
+| **Reply to active FIFO item** | `"同意，导出 LaTeX 表格并跑一遍测试"` |
+| **Switch model & thinking effort** | `set api-gateway model gpt-5 effort high` / `"把 ml-paper 模型改成 neon，思考强度调成极高"` |
+| **FIFO Queue Navigation** | `next` (`n`) · `skip` (`s`) · `repeat` (`r`) · `details` (`d`) · `status` |
+
+---
+
+## Architecture
+
+```text
+VoicePilot/
+├── voicepilot                 # Zero-install instant CLI launcher
+├── antigravity-plugin/        # Native Antigravity plugin bundle (MCP + Skill + Logo)
+├── src/voicepilot/
+│   ├── models.py              # Unified session, effort, inbox & routing contracts
+│   ├── store.py               # Thread-safe SQLite WAL registry & atomic FIFO inbox queue
+│   ├── discovery.py           # Auto-discovery of Antigravity/Codex/Claude sessions & folders
+│   ├── orchestrator.py        # Concurrent worker pool & natural multi-clause voice router
+│   ├── voice.py               # Zero-key cross-platform TTS lock & optional local Whisper STT
+│   ├── mcp_server.py          # Dual-framing (JSONL & Content-Length) Stdio MCP Server
+│   └── adapters/              # Official CLI & REST adapters (antigravity, chatgpt, claude, mock)
+└── tests/test_voicepilot.py   # End-to-end acceptance test suite
+```
+
+## License
+
+Released under the [MIT License](./LICENSE).

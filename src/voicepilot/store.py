@@ -1,0 +1,862 @@
+"""Thread-safe SQLite state store and strict FIFO voice inbox for VoicePilot."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Union
+
+from voicepilot.models import (
+    EffortLevel,
+    EventType,
+    InboxItem,
+    InboxStatus,
+    Provider,
+    SessionConfig,
+    SessionStatus,
+)
+
+
+def _utc_now() -> str:
+    """Return current UTC timestamp in ISO-8601 format."""
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS sessions (
+    name TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    project_dir TEXT NOT NULL,
+    model TEXT,
+    effort TEXT NOT NULL DEFAULT 'medium',
+    mode TEXT NOT NULL DEFAULT 'auto',
+    external_session_id TEXT,
+    status TEXT NOT NULL DEFAULT 'idle',
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    extra_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS turns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_name TEXT NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    model TEXT,
+    effort TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_turns_session_id ON turns(session_name, id);
+
+CREATE TABLE IF NOT EXISTS inbox_queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_name TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    project_dir TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    spoken_summary TEXT NOT NULL,
+    raw_output TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    model_used TEXT,
+    effort_used TEXT,
+    created_at TEXT NOT NULL,
+    handled_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_inbox_status_id ON inbox_queue(status, id);
+"""
+
+
+class StateStore:
+    """Persistent SQLite store for sessions, conversation turns, and FIFO inbox items."""
+
+    def __init__(self, db_path: Optional[Union[str, Path]] = None) -> None:
+        raw_path = db_path or os.environ.get("VOICEPILOT_DB")
+        if raw_path:
+            raw_str = str(raw_path)
+            self.db_path: Path = (
+                Path(":memory:") if raw_str == ":memory:" else Path(os.path.expanduser(raw_str))
+            )
+        else:
+            self.db_path = Path.home() / ".voicepilot" / "state.db"
+
+        self._is_memory = str(self.db_path) == ":memory:"
+        if not self._is_memory:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+
+        self._lock = threading.RLock()
+        self._memory_conn: Optional[sqlite3.Connection] = None
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        """Create or return a configured SQLite connection with manual transaction control."""
+        if self._is_memory:
+            if self._memory_conn is None:
+                conn = sqlite3.connect(
+                    ":memory:",
+                    timeout=15.0,
+                    isolation_level=None,
+                    check_same_thread=False,
+                )
+                conn.row_factory = sqlite3.Row
+                self._apply_pragmas(conn)
+                self._memory_conn = conn
+            return self._memory_conn
+
+        conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=15.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        conn.row_factory = sqlite3.Row
+        self._apply_pragmas(conn)
+        return conn
+
+    @staticmethod
+    def _apply_pragmas(conn: sqlite3.Connection) -> None:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=15000;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+
+    def _close_if_ephemeral(self, conn: sqlite3.Connection) -> None:
+        if not self._is_memory:
+            conn.close()
+
+    def _init_db(self) -> None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.executescript(_SCHEMA_SQL)
+                self._apply_pragmas(conn)
+            finally:
+                self._close_if_ephemeral(conn)
+
+    # ------------------------------------------------------------------
+    # Row Mappers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_session(row: sqlite3.Row) -> SessionConfig:
+        try:
+            extra = json.loads(row["extra_json"] or "{}")
+            if not isinstance(extra, dict):
+                extra = {}
+        except (ValueError, TypeError):
+            extra = {}
+
+        return SessionConfig(
+            name=row["name"],
+            provider=Provider.normalize(row["provider"]),
+            project_dir=row["project_dir"],
+            model=row["model"],
+            effort=EffortLevel.normalize(row["effort"]),
+            mode=row["mode"],
+            external_session_id=row["external_session_id"],
+            status=SessionStatus(row["status"]),
+            last_error=row["last_error"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+            extra=extra,
+        )
+
+    @staticmethod
+    def _row_to_inbox(row: sqlite3.Row) -> InboxItem:
+        return InboxItem(
+            id=int(row["id"]),
+            session_name=row["session_name"],
+            provider=Provider.normalize(row["provider"]),
+            project_dir=row["project_dir"],
+            event_type=EventType(row["event_type"]),
+            spoken_summary=row["spoken_summary"],
+            raw_output=row["raw_output"],
+            status=InboxStatus(row["status"]),
+            model_used=row["model_used"],
+            effort_used=row["effort_used"],
+            created_at=row["created_at"],
+            handled_at=row["handled_at"],
+        )
+
+    # ------------------------------------------------------------------
+    # Session Management
+    # ------------------------------------------------------------------
+
+    def upsert_session(self, config: SessionConfig) -> SessionConfig:
+        provider = (
+            config.provider
+            if isinstance(config.provider, Provider)
+            else Provider.normalize(str(config.provider))
+        )
+        effort = (
+            config.effort
+            if isinstance(config.effort, EffortLevel)
+            else EffortLevel.normalize(str(config.effort))
+        )
+        status = (
+            config.status
+            if isinstance(config.status, SessionStatus)
+            else SessionStatus(str(config.status))
+        )
+        norm_project_dir = os.path.expanduser(config.project_dir)
+        norm_model = None if config.model == "" else config.model
+        now = _utc_now()
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                existing_row = conn.execute(
+                    "SELECT * FROM sessions WHERE name = ?",
+                    (config.name,),
+                ).fetchone()
+
+                if existing_row is None:
+                    created_at = config.created_at or now
+                    updated_at = config.updated_at or now
+                    extra_json = json.dumps(config.extra or {}, ensure_ascii=False)
+                    conn.execute(
+                        """
+                        INSERT INTO sessions (
+                            name, provider, project_dir, model, effort, mode,
+                            external_session_id, status, last_error,
+                            created_at, updated_at, extra_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            config.name,
+                            provider.value,
+                            norm_project_dir,
+                            norm_model,
+                            effort.value,
+                            config.mode or "auto",
+                            config.external_session_id,
+                            status.value,
+                            config.last_error,
+                            created_at,
+                            updated_at,
+                            extra_json,
+                        ),
+                    )
+                else:
+                    existing = self._row_to_session(existing_row)
+                    target_changed = (
+                        provider != existing.provider
+                        or norm_project_dir != existing.project_dir
+                    )
+                    if config.external_session_id is not None:
+                        ext_id: Optional[str] = config.external_session_id
+                    elif target_changed:
+                        ext_id = None
+                    else:
+                        ext_id = existing.external_session_id
+
+                    merged_extra = {**existing.extra, **(config.extra or {})}
+                    conn.execute(
+                        """
+                        UPDATE sessions
+                        SET provider = ?,
+                            project_dir = ?,
+                            model = ?,
+                            effort = ?,
+                            mode = ?,
+                            external_session_id = ?,
+                            status = ?,
+                            last_error = ?,
+                            updated_at = ?,
+                            extra_json = ?
+                        WHERE name = ?
+                        """,
+                        (
+                            provider.value,
+                            norm_project_dir,
+                            norm_model,
+                            effort.value,
+                            config.mode or existing.mode or "auto",
+                            ext_id,
+                            status.value,
+                            config.last_error,
+                            now,
+                            json.dumps(merged_extra, ensure_ascii=False),
+                            config.name,
+                        ),
+                    )
+
+                row = conn.execute(
+                    "SELECT * FROM sessions WHERE name = ?",
+                    (config.name,),
+                ).fetchone()
+                conn.execute("COMMIT;")
+                return self._row_to_session(row)
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+            finally:
+                self._close_if_ephemeral(conn)
+
+    def get_session(self, name: str) -> Optional[SessionConfig]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM sessions WHERE name = ?",
+                    (name,),
+                ).fetchone()
+                return self._row_to_session(row) if row is not None else None
+            finally:
+                self._close_if_ephemeral(conn)
+
+    def list_sessions(self) -> List[SessionConfig]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT * FROM sessions ORDER BY name ASC"
+                ).fetchall()
+                return [self._row_to_session(r) for r in rows]
+            finally:
+                self._close_if_ephemeral(conn)
+
+    def update_session_settings(
+        self,
+        name: str,
+        *,
+        model: Optional[str] = None,
+        effort: Optional[Union[EffortLevel, str]] = None,
+        mode: Optional[str] = None,
+        provider: Optional[Union[Provider, str]] = None,
+        project_dir: Optional[str] = None,
+        reset_external_session: bool = False,
+    ) -> SessionConfig:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                row = conn.execute(
+                    "SELECT * FROM sessions WHERE name = ?",
+                    (name,),
+                ).fetchone()
+                if row is None:
+                    conn.execute("ROLLBACK;")
+                    raise KeyError(f"Session '{name}' not found.")
+
+                current = self._row_to_session(row)
+
+                new_model = current.model
+                if model is not None:
+                    new_model = None if model == "" else model
+
+                new_effort = current.effort
+                if effort is not None:
+                    new_effort = (
+                        effort
+                        if isinstance(effort, EffortLevel)
+                        else EffortLevel.normalize(str(effort))
+                    )
+
+                new_mode = current.mode if mode is None else mode
+
+                new_provider = current.provider
+                if provider is not None:
+                    new_provider = (
+                        provider
+                        if isinstance(provider, Provider)
+                        else Provider.normalize(str(provider))
+                    )
+
+                new_project_dir = (
+                    current.project_dir
+                    if project_dir is None
+                    else os.path.expanduser(project_dir)
+                )
+
+                new_ext_id = current.external_session_id
+                if reset_external_session or new_provider != current.provider:
+                    new_ext_id = None
+
+                now = _utc_now()
+                conn.execute(
+                    """
+                    UPDATE sessions
+                    SET provider = ?,
+                        project_dir = ?,
+                        model = ?,
+                        effort = ?,
+                        mode = ?,
+                        external_session_id = ?,
+                        updated_at = ?
+                    WHERE name = ?
+                    """,
+                    (
+                        new_provider.value,
+                        new_project_dir,
+                        new_model,
+                        new_effort.value,
+                        new_mode,
+                        new_ext_id,
+                        now,
+                        name,
+                    ),
+                )
+                updated_row = conn.execute(
+                    "SELECT * FROM sessions WHERE name = ?",
+                    (name,),
+                ).fetchone()
+                conn.execute("COMMIT;")
+                return self._row_to_session(updated_row)
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+            finally:
+                self._close_if_ephemeral(conn)
+
+    def update_session_runtime(
+        self,
+        name: str,
+        *,
+        status: Optional[SessionStatus] = None,
+        external_session_id: Optional[str] = None,
+        last_error: Optional[str] = None,
+        clear_error: bool = False,
+    ) -> Optional[SessionConfig]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                row = conn.execute(
+                    "SELECT * FROM sessions WHERE name = ?",
+                    (name,),
+                ).fetchone()
+                if row is None:
+                    conn.execute("ROLLBACK;")
+                    return None
+
+                current = self._row_to_session(row)
+
+                new_status = current.status
+                if status is not None:
+                    new_status = (
+                        status
+                        if isinstance(status, SessionStatus)
+                        else SessionStatus(str(status))
+                    )
+
+                new_ext_id = (
+                    current.external_session_id
+                    if external_session_id is None
+                    else external_session_id
+                )
+
+                new_error = current.last_error
+                if last_error is not None:
+                    new_error = last_error
+                elif clear_error:
+                    new_error = None
+
+                now = _utc_now()
+                conn.execute(
+                    """
+                    UPDATE sessions
+                    SET status = ?,
+                        external_session_id = ?,
+                        last_error = ?,
+                        updated_at = ?
+                    WHERE name = ?
+                    """,
+                    (
+                        new_status.value,
+                        new_ext_id,
+                        new_error,
+                        now,
+                        name,
+                    ),
+                )
+                updated_row = conn.execute(
+                    "SELECT * FROM sessions WHERE name = ?",
+                    (name,),
+                ).fetchone()
+                conn.execute("COMMIT;")
+                return self._row_to_session(updated_row)
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+            finally:
+                self._close_if_ephemeral(conn)
+
+    def delete_session(self, name: str) -> bool:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                cursor = conn.execute("DELETE FROM sessions WHERE name = ?", (name,))
+                conn.execute("COMMIT;")
+                return cursor.rowcount > 0
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+            finally:
+                self._close_if_ephemeral(conn)
+
+    # ------------------------------------------------------------------
+    # Turn History
+    # ------------------------------------------------------------------
+
+    def record_turn(
+        self,
+        session_name: str,
+        role: str,
+        content: str,
+        model: Optional[str] = None,
+        effort: Optional[str] = None,
+    ) -> int:
+        effort_val = effort.value if isinstance(effort, EffortLevel) else effort
+        now = _utc_now()
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                cursor = conn.execute(
+                    """
+                    INSERT INTO turns (session_name, role, content, model, effort, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (session_name, role, content, model, effort_val, now),
+                )
+                turn_id = int(cursor.lastrowid)
+                conn.execute("COMMIT;")
+                return turn_id
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+            finally:
+                self._close_if_ephemeral(conn)
+
+    def get_turns(self, session_name: str, limit: int = 20) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT id, session_name, role, content, model, effort, created_at
+                    FROM turns
+                    WHERE session_name = ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (session_name, limit),
+                ).fetchall()
+                turns = [dict(r) for r in reversed(rows)]
+                return turns
+            finally:
+                self._close_if_ephemeral(conn)
+
+    # ------------------------------------------------------------------
+    # Strict FIFO Voice Inbox Queue
+    # ------------------------------------------------------------------
+
+    def enqueue_inbox(
+        self,
+        session_name: str,
+        provider: Union[Provider, str],
+        project_dir: str,
+        event_type: Union[EventType, str],
+        spoken_summary: str,
+        raw_output: str,
+        model_used: Optional[str] = None,
+        effort_used: Optional[str] = None,
+    ) -> InboxItem:
+        norm_provider = (
+            provider
+            if isinstance(provider, Provider)
+            else Provider.normalize(str(provider))
+        )
+        norm_event = (
+            event_type
+            if isinstance(event_type, EventType)
+            else EventType(str(event_type))
+        )
+        norm_effort = (
+            effort_used.value
+            if isinstance(effort_used, EffortLevel)
+            else effort_used
+        )
+        norm_dir = os.path.expanduser(project_dir)
+        now = _utc_now()
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                cursor = conn.execute(
+                    """
+                    INSERT INTO inbox_queue (
+                        session_name, provider, project_dir, event_type,
+                        spoken_summary, raw_output, status,
+                        model_used, effort_used, created_at, handled_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                    """,
+                    (
+                        session_name,
+                        norm_provider.value,
+                        norm_dir,
+                        norm_event.value,
+                        spoken_summary,
+                        raw_output,
+                        InboxStatus.PENDING.value,
+                        model_used,
+                        norm_effort,
+                        now,
+                    ),
+                )
+                item_id = int(cursor.lastrowid)
+                row = conn.execute(
+                    "SELECT * FROM inbox_queue WHERE id = ?",
+                    (item_id,),
+                ).fetchone()
+                conn.execute("COMMIT;")
+                return self._row_to_inbox(row)
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+            finally:
+                self._close_if_ephemeral(conn)
+
+    def get_current_reading(self) -> Optional[InboxItem]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    """
+                    SELECT * FROM inbox_queue
+                    WHERE status = ?
+                    ORDER BY id DESC
+                    LIMIT 1
+                    """,
+                    (InboxStatus.READING.value,),
+                ).fetchone()
+                return self._row_to_inbox(row) if row is not None else None
+            finally:
+                self._close_if_ephemeral(conn)
+
+    def pop_next_inbox(self, mark_previous_handled: bool = True) -> Optional[InboxItem]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                now = _utc_now()
+                if mark_previous_handled:
+                    conn.execute(
+                        """
+                        UPDATE inbox_queue
+                        SET status = ?, handled_at = ?
+                        WHERE status = ?
+                        """,
+                        (
+                            InboxStatus.HANDLED.value,
+                            now,
+                            InboxStatus.READING.value,
+                        ),
+                    )
+
+                next_row = conn.execute(
+                    """
+                    SELECT * FROM inbox_queue
+                    WHERE status = ?
+                    ORDER BY id ASC
+                    LIMIT 1
+                    """,
+                    (InboxStatus.PENDING.value,),
+                ).fetchone()
+
+                if next_row is None:
+                    conn.execute("COMMIT;")
+                    return None
+
+                item_id = int(next_row["id"])
+                conn.execute(
+                    "UPDATE inbox_queue SET status = ? WHERE id = ?",
+                    (InboxStatus.READING.value, item_id),
+                )
+                updated_row = conn.execute(
+                    "SELECT * FROM inbox_queue WHERE id = ?",
+                    (item_id,),
+                ).fetchone()
+                conn.execute("COMMIT;")
+                return self._row_to_inbox(updated_row)
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+            finally:
+                self._close_if_ephemeral(conn)
+
+    def skip_current_and_pop_next(self) -> Optional[InboxItem]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                now = _utc_now()
+                conn.execute(
+                    """
+                    UPDATE inbox_queue
+                    SET status = ?, handled_at = ?
+                    WHERE status = ?
+                    """,
+                    (
+                        InboxStatus.SKIPPED.value,
+                        now,
+                        InboxStatus.READING.value,
+                    ),
+                )
+
+                next_row = conn.execute(
+                    """
+                    SELECT * FROM inbox_queue
+                    WHERE status = ?
+                    ORDER BY id ASC
+                    LIMIT 1
+                    """,
+                    (InboxStatus.PENDING.value,),
+                ).fetchone()
+
+                if next_row is None:
+                    conn.execute("COMMIT;")
+                    return None
+
+                item_id = int(next_row["id"])
+                conn.execute(
+                    "UPDATE inbox_queue SET status = ? WHERE id = ?",
+                    (InboxStatus.READING.value, item_id),
+                )
+                updated_row = conn.execute(
+                    "SELECT * FROM inbox_queue WHERE id = ?",
+                    (item_id,),
+                ).fetchone()
+                conn.execute("COMMIT;")
+                return self._row_to_inbox(updated_row)
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+            finally:
+                self._close_if_ephemeral(conn)
+
+    def peek_pending_inbox(self, limit: int = 50) -> List[InboxItem]:
+        if limit <= 0:
+            return []
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM inbox_queue
+                    WHERE status = ?
+                    ORDER BY id ASC
+                    LIMIT ?
+                    """,
+                    (InboxStatus.PENDING.value, limit),
+                ).fetchall()
+                return [self._row_to_inbox(r) for r in rows]
+            finally:
+                self._close_if_ephemeral(conn)
+
+    def get_inbox_item(self, item_id: int) -> Optional[InboxItem]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM inbox_queue WHERE id = ?",
+                    (item_id,),
+                ).fetchone()
+                return self._row_to_inbox(row) if row is not None else None
+            finally:
+                self._close_if_ephemeral(conn)
+
+    def pending_count(self) -> int:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM inbox_queue WHERE status = ?",
+                    (InboxStatus.PENDING.value,),
+                ).fetchone()
+                return int(row["cnt"]) if row is not None else 0
+            finally:
+                self._close_if_ephemeral(conn)
+
+    def mark_inbox_status(
+        self, item_id: int, status: InboxStatus
+    ) -> Optional[InboxItem]:
+        norm_status = (
+            status
+            if isinstance(status, InboxStatus)
+            else InboxStatus(str(status))
+        )
+        handled_at: Optional[str] = (
+            _utc_now()
+            if norm_status in (InboxStatus.HANDLED, InboxStatus.SKIPPED)
+            else None
+        )
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                cursor = conn.execute(
+                    """
+                    UPDATE inbox_queue
+                    SET status = ?, handled_at = ?
+                    WHERE id = ?
+                    """,
+                    (norm_status.value, handled_at, item_id),
+                )
+                if cursor.rowcount == 0:
+                    conn.execute("ROLLBACK;")
+                    return None
+                row = conn.execute(
+                    "SELECT * FROM inbox_queue WHERE id = ?",
+                    (item_id,),
+                ).fetchone()
+                conn.execute("COMMIT;")
+                return self._row_to_inbox(row)
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+            finally:
+                self._close_if_ephemeral(conn)
+
+    def clear_handled_inbox(self) -> int:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                cursor = conn.execute(
+                    "DELETE FROM inbox_queue WHERE status IN (?, ?)",
+                    (InboxStatus.HANDLED.value, InboxStatus.SKIPPED.value),
+                )
+                deleted = int(cursor.rowcount)
+                conn.execute("COMMIT;")
+                return deleted
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+            finally:
+                self._close_if_ephemeral(conn)

@@ -1,0 +1,131 @@
+<div align="center">
+
+<img src="./antigravity-plugin/assets/logo.svg" width="92" alt="VoicePilot Logo" />
+
+# VoicePilot
+
+**跨 AI Agent 平台（Antigravity · ChatGPT/Codex · Claude Code）的语音总控台与严格 FIFO 听审队列**
+
+[**English**](./README.md) · [**简体中文**](./README_zh.md)
+
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](./pyproject.toml)
+[![零第三方必装依赖](https://img.shields.io/badge/核心依赖-0%20第三方包-10B981)](./pyproject.toml)
+[![MCP 协议支持](https://img.shields.io/badge/MCP-Stdio%202.0-818CF8)](./src/voicepilot/mcp_server.py)
+[![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B)](./LICENSE)
+
+</div>
+
+---
+
+**VoicePilot** 让你通过一个语音总控窗口（或直接在当前 **Antigravity 原生语音模式** 对话里通过 MCP），同时跨多个项目文件夹指挥 **Google Antigravity (`agy`)**、**OpenAI ChatGPT (`codex`)** 和 **Claude Code (`claude`)** 上的多个独立对话。
+
+当后台多个项目的 Agent 并发跑完任务或停在权限确认时，VoicePilot 绝不会一窝蜂乱插嘴：所有新消息会自动剔除冗长代码块、浓缩成 **1~3 句适合耳朵听的口语摘要**，并按实际完成先后顺序排入**严格 FIFO 语音收件箱队列**，等你逐条收听、拍板处理。
+
+<div align="center">
+
+![VoicePilot 终端演示](./assets/demo.gif)
+
+*[点击查看高清演示视频 (`assets/demo.mp4`)](./assets/demo.mp4)*
+
+</div>
+
+---
+
+## 核心特性
+
+- **0 API Key 启动（直接复用本机已登录订阅）**：自动扫描并复用本机已登录的官方 CLI（`agy`、通过 ChatGPT Plus/Pro/Team 登录的 `codex`、以及 `claude`），免去额外充 API Key 的开销；同时也兼容 `GEMINI_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`。
+- **自动接管现有会话 & 免预挂载直接开新对话**：
+  - 执行 `./voicepilot sync`（或启动自动扫描）即可自动发现并接管本机已有的 Antigravity、ChatGPT/Codex 与 Claude Code 会话，无需手动逐个挂载。
+  - 直接说自然语言即可在任意项目目录下开启全新对话（自动模糊检索桌面与常用工作区文件夹）。
+- **纯自然语言切换模型与思考强度（Thinking Effort）**：无需记固定参数，直接说 *“把 ml-paper 的模型换成 neon，思考强度调到极高”*，底层自动映射为各平台的模型与推理强度参数（`none | low | medium | high | xhigh | max`）。
+- **严格 FIFO 语音收件箱队列**：基于 SQLite WAL 原子事务，谁先跑完谁先入队，自动保留句末的关键确认提问，念完第 1 条等你开口决策后再念第 2 条。
+- **双主控台形态**：
+  1. **独立终端语音总控台**（`./voicepilot console`）：自带免 Key 本地 TTS 朗读（macOS `say` / Linux `spd-say` / Windows `System.Speech`，可选扩展 `edge-tts` 与 `faster-whisper`）。
+  2. **Antigravity 原生插件 / MCP 模式**（`antigravity-plugin/` & `./voicepilot mcp`）：把你当前正在聊的 Antigravity 窗口直接变成跨平台语音指挥中心。
+
+---
+
+## 快速上手（零安装即插即用）
+
+```bash
+git clone https://github.com/Jiaxin2006/VoicePilot.git
+cd VoicePilot
+
+# 1. 检测本机 Antigravity / ChatGPT / Claude 订阅就绪状态
+./voicepilot doctor
+
+# 2. 自动扫描并接管本机已有的跨平台对话
+./voicepilot sync
+
+# 3. 运行 10 秒多项目并发返回 + FIFO 顺序语音播报演示
+./voicepilot demo
+
+# 4. 启动交互式语音总控台
+./voicepilot console
+```
+
+> **提示 — 免 API 费用直接复用你的 ChatGPT 订阅账号：**
+> ```bash
+> npm install -g @openai/codex && codex login
+> ```
+> 在弹出的浏览器点击 **Sign in with ChatGPT** 登录一次，VoicePilot 即会自动识别 `Logged in using ChatGPT`。
+
+---
+
+## 把当前 Antigravity 窗口变成你的“主力语音总控台”
+
+一键安装内置的 Antigravity 插件包（同时包含 `voicepilot-mcp` 服务与 `voicepilot` 调度技能，无需重启即可被发现）：
+
+```bash
+./voicepilot install-plugin
+```
+
+或者单独注册 MCP Server：
+
+```bash
+agy mcp add voicepilot -- python3 /path/to/VoicePilot/voicepilot mcp
+```
+
+挂载完成后，直接在 Antigravity 打开 **Voice Mode** 用自然语言吩咐即可：
+- *“在 `api-gateway` 开个新的 ChatGPT 对话，模型用 `o3`，思考强度调到极高，帮我排查连接池超时。”*
+- *“把 `ml-paper` 的模型换成 `neon`，思考强度改成高，汇总一下消融实验表格。”*
+- *“看看收件箱队列里有新返回吗？按顺序念下一条给我听。”*
+
+---
+
+## 自然语言口令速查
+
+支持在一句话里用 `；` 或 `然后` / `顺便` 串联多个跨项目动作：
+
+| 你的意图 | 自然语言口令示例 |
+| :--- | :--- |
+| **自动接管现有会话** | `接管所有会话` / `同步会话` / `sync` |
+| **免挂载直接开新对话** | `在 api-gateway 开个新的 ChatGPT 对话，模型用 o3，思考强度调到极高，排查超时` |
+| **跨项目派发指令** | `让 ml-paper 检查数据预处理脚本` / `@api-gateway 跑一遍单元测试` |
+| **拍板回复当前播报项** | `同意，导出 LaTeX 表格并保存到 paper 目录` |
+| **动态切模型与思考强度** | `把 ml-paper 的模型改成 neon，思考强度调成极高` / `set api-gateway model gpt-5 effort high` |
+| **FIFO 队列控制** | `下一条` (`n`) · `跳过` (`s`) · `重念` (`r`) · `详细` (`d`) · `状态` |
+
+---
+
+## 目录结构
+
+```text
+VoicePilot/
+├── voicepilot                 # 零安装即跑启动入口
+├── antigravity-plugin/        # Antigravity 原生插件包 (MCP + Skill + Logo)
+├── assets/                    # 终端实机演示动图 (demo.gif) 与高清视频 (demo.mp4)
+├── src/voicepilot/
+│   ├── models.py              # 跨平台会话、思考强度与收件箱数据模型
+│   ├── store.py               # SQLite WAL 会话表与严格 FIFO 原子收件箱队列
+│   ├── discovery.py           # 自动发现本机活跃对话与工作区文件夹模糊定位
+│   ├── orchestrator.py        # 后台并发调度池与中英多子句自然语言路由器
+│   ├── voice.py               # 跨平台免 Key 串行防打断 TTS 与可选本地 Whisper STT
+│   ├── mcp_server.py          # 双帧自适应 (JSONL & Content-Length) Stdio MCP 服务
+│   └── adapters/              # 官方 CLI 与 REST 适配器层 (antigravity, chatgpt, claude, mock)
+└── tests/test_voicepilot.py   # 端到端功能验收测试集
+```
+
+## 开源协议
+
+基于 [MIT License](./LICENSE) 开源发布。

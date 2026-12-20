@@ -1,0 +1,12 @@
+{
+  "name": "voicepilot",
+  "displayName": "VoicePilot",
+  "version": "0.1.0",
+  "description": "Cross-agent voice dispatcher and strict FIFO inbox queue for Antigravity, ChatGPT/Codex, and Claude Code.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "同步并列出当前所有正在管理的多平台对话和收件箱队列状态",
+    "在 EcoXplain 开个新的 ChatGPT 对话，用 o3 模型和高思考强度梳理项目结构",
+    "按严格先后顺序播报收件箱队列里的下一条返回消息"
+  ]
+}

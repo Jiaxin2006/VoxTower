@@ -1,0 +1,539 @@
+"""CLI entrypoint and interactive Terminal Voice Console for VoicePilot."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import List, Optional
+
+from voicepilot import __version__
+from voicepilot.config import (
+    VoicePilotSettings,
+    diagnose_providers,
+    load_config,
+    sync_config_sessions,
+)
+from voicepilot.models import EffortLevel, InboxItem, Provider, SessionConfig, SessionStatus
+from voicepilot.orchestrator import VoicePilotOrchestrator
+from voicepilot.store import StateStore
+from voicepilot.voice import VoiceEngine
+
+
+# ANSI styling helpers (gracefully disabled when NO_COLOR is set or non-TTY)
+def _use_color() -> bool:
+    return sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def _c(text: str, code: str) -> str:
+    if not _use_color():
+        return text
+    return f"\033[{code}m{text}\033[0m"
+
+
+STATUS_BADGES = {
+    SessionStatus.IDLE: ("● 空闲", "32"),
+    SessionStatus.RUNNING: ("↻ 执行中", "36"),
+    SessionStatus.WAITING_APPROVAL: ("⏸ 待拍板", "33"),
+    SessionStatus.ERROR: ("✖ 异常", "31"),
+}
+
+PROVIDER_LABELS = {
+    Provider.ANTIGRAVITY: "Antigravity (agy)",
+    Provider.CHATGPT: "ChatGPT / Codex",
+    Provider.CLAUDE: "Claude Code",
+    Provider.MOCK: "Mock Agent",
+}
+
+
+def _build_orchestrator(
+    config_path: Optional[str] = None,
+    db_path: Optional[str] = None,
+    no_speak: bool = False,
+    auto_sync: bool = True,
+) -> VoicePilotOrchestrator:
+    settings: VoicePilotSettings = load_config(config_path)
+    if db_path:
+        settings.db_path = db_path
+    if no_speak:
+        settings.auto_speak = False
+
+    store = StateStore(db_path=settings.db_path)
+    if settings.sessions:
+        sync_config_sessions(settings, store)
+
+    voice = VoiceEngine(
+        tts_engine=settings.tts_engine,
+        rate=settings.tts_rate,
+        voice=settings.tts_voice,
+        stt_engine=settings.stt_engine,
+        dry_run=not settings.auto_speak,
+    )
+    orch = VoicePilotOrchestrator(store=store, settings=settings, voice=voice)
+    if auto_sync and not db_path:
+        try:
+            orch.sync_sessions()
+        except Exception:
+            pass
+    return orch
+
+
+def render_dashboard(orch: VoicePilotOrchestrator, last_feedback: Optional[str] = None) -> str:
+    sessions = orch.list_sessions()
+    pending = orch.store.pending_count()
+    current: Optional[InboxItem] = orch.store.get_current_reading()
+    tts_state = "🔊 开启" if (orch.settings.auto_speak and not orch.voice.dry_run) else "🔇 静音"
+
+    lines: List[str] = []
+    header = (
+        f"╭─ VoicePilot v{__version__} ── 总控: {orch.settings.orchestrator_provider.value} "
+        f"── 语音播报: {tts_state} ── FIFO 待播队列: {pending} 条 ─╮"
+    )
+    lines.append(_c(header, "1;36"))
+
+    if not sessions:
+        lines.append("│ 尚未挂载任何项目对话。可用指令添加：                                         │")
+        lines.append("│   添加项目 demo 路径 ~/Desktop 使用 antigravity                              │")
+        lines.append("│   或命令行: voicepilot add backend --provider chatgpt --dir ~/code/api       │")
+    else:
+        lines.append(_c("│ [纳管项目对话 Workers]", "1"))
+        for idx, s in enumerate(sessions, start=1):
+            badge_txt, color = STATUS_BADGES.get(s.status, (s.status.value, "0"))
+            badge = _c(f"{badge_txt:<7}", color)
+            model_txt = s.model or "default"
+            effort_txt = s.effort.value
+            proj_short = s.project_dir.replace(str(Path.home()), "~")
+            lines.append(
+                f"│  [{idx}] {_c(f'{s.name:<12}', '1')} "
+                f"{s.provider.value:<12} model={_c(f'{model_txt:<14}', '35')} "
+                f"effort={_c(f'{effort_txt:<6}', '33')} {badge}  {proj_short}"
+            )
+
+    lines.append("├──────────────────────────────────────────────────────────────────────────────┤")
+    if current:
+        lines.append(
+            _c(
+                f"│ 📻 当前处理消息 (#{current.id} | {current.session_name} / {current.provider.value} "
+                f"| 状态: {current.event_type.value} | 队列剩余: {pending} 条)",
+                "1;33",
+            )
+        )
+        lines.append(f"│    摘要: {current.spoken_summary}")
+    else:
+        if pending > 0:
+            lines.append(_c(f"│ 📬 收件箱有 {pending} 条新返回排队中！直接按 [回车] 或输入 n 播报下一条。", "1;32"))
+        else:
+            lines.append("│ 📭 当前收件箱队列为空。可直接语音/输入派活，例如：")
+            lines.append("│    “让 paper 总结目录结构；把 paper 思考强度改成高”")
+
+    if last_feedback:
+        lines.append("├──────────────────────────────────────────────────────────────────────────────┤")
+        for fb_line in last_feedback.splitlines():
+            lines.append(f"│ ⚡ {fb_line}")
+
+    lines.append("├──────────────────────────────────────────────────────────────────────────────┤")
+    lines.append(
+        "│ 快捷键: [Enter/n] 播报下一条  [s] 跳过  [r] 重念  [d] 展开原文  [m] 静音切换  [q] 退出 │"
+    )
+    lines.append(_c("╰──────────────────────────────────────────────────────────────────────────────╯", "1;36"))
+    return "\n".join(lines)
+
+
+def cmd_doctor(_args: argparse.Namespace) -> int:
+    print(_c(f"VoicePilot v{__version__} 环境与订阅复用自检 (Doctor)", "1;36"))
+    print("─" * 78)
+    for h in diagnose_providers():
+        label = PROVIDER_LABELS.get(h.provider, h.provider.value)
+        inst = _c("已安装", "32") if h.installed else _c("未检测到 CLI", "33")
+        auth = _c(f"已就绪 ({h.auth_method})", "32") if h.authenticated else _c("未登录/未配置", "33")
+        print(f"• {label:<20} | 安装: {inst} | 认证: {auth}")
+        if h.binary_path:
+            print(f"    路径: {h.binary_path}")
+        if h.detail:
+            print(f"    详情: {h.detail}")
+        if h.setup_hint and not h.authenticated:
+            print(f"    👉 指引: {h.setup_hint}")
+    print("─" * 78)
+    tts_ok = Path("/usr/bin/say").exists() or sys.platform != "darwin"
+    print(f"• 本地免 Key 语音播报 (TTS): {_c('已就绪 (/usr/bin/say)', '32') if tts_ok else '可用跨平台回退'}")
+    return 0
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    orch = _build_orchestrator(args.config, args.db, no_speak=True, auto_sync=False)
+    info = orch.sync_sessions()
+    print(f"🔄 自动扫描完成：发现 {info['discovered_count']} 个本机会话，新接管 {info['adopted_count']} 个，当前共管理 {info['total_sessions']} 个会话。")
+    print(render_dashboard(orch))
+    return 0
+
+
+def cmd_add(args: argparse.Namespace) -> int:
+    orch = _build_orchestrator(args.config, args.db, no_speak=True)
+    session = orch.register_session(
+        name=args.name,
+        provider=args.provider,
+        project_dir=args.dir,
+        model=args.model,
+        effort=args.effort,
+        mode=args.mode,
+    )
+    print(
+        f"✅ 已注册会话 [{session.name}] -> provider={session.provider.value}, "
+        f"dir={session.project_dir}, model={session.model or 'default'}, effort={session.effort.value}"
+    )
+    return 0
+
+
+def cmd_set(args: argparse.Namespace) -> int:
+    orch = _build_orchestrator(args.config, args.db, no_speak=True)
+    session = orch.configure_session(
+        name=args.name,
+        model=args.model,
+        effort=args.effort,
+        mode=args.mode,
+        provider=args.provider,
+        project_dir=args.dir,
+        reset_session=args.reset,
+    )
+    print(
+        f"✅ 已更新会话 [{session.name}] -> provider={session.provider.value}, "
+        f"model={session.model or 'default'}, effort={session.effort.value}, mode={session.mode}"
+    )
+    return 0
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    orch = _build_orchestrator(args.config, args.db, no_speak=True)
+    print(render_dashboard(orch))
+    return 0
+
+
+def cmd_send(args: argparse.Namespace) -> int:
+    orch = _build_orchestrator(args.config, args.db, no_speak=args.no_speak)
+    prompt = " ".join(args.prompt).strip()
+    if not prompt:
+        print("错误: 指令内容不能为空。", file=sys.stderr)
+        return 1
+    if args.wait:
+        item = orch.dispatch(args.name, prompt, wait=True)
+        assert isinstance(item, InboxItem)
+        print(f"✅ [{item.session_name}] 已完成并入队 (#{item.id}, {item.event_type.value}):")
+        print(f"   摘要: {item.spoken_summary}")
+        if args.announce:
+            orch.pop_and_announce()
+    else:
+        # In single-shot CLI process, wait for completion unless running inside persistent console
+        print(f"🚀 正在向 [{args.name}] 发送指令 ({prompt})...")
+        item = orch.dispatch(args.name, prompt, wait=True)
+        assert isinstance(item, InboxItem)
+        print(f"📬 已推入 FIFO 语音队列 (#{item.id} | 待处理共 {orch.store.pending_count()} 条)")
+        print(f"   口语摘要: {item.spoken_summary}")
+    return 0
+
+
+def cmd_next(args: argparse.Namespace) -> int:
+    orch = _build_orchestrator(args.config, args.db, no_speak=args.no_speak)
+    if args.details:
+        cur = orch.store.get_current_reading()
+        if not cur:
+            res = orch.pop_and_announce(speak=not args.no_speak)
+            cur = res[0] if res else None
+        if not cur:
+            print("📭 当前没有可查看详情的消息。")
+            return 0
+        print(_c(f"=== #{cur.id} [{cur.session_name} / {cur.provider.value}] 完整输出 ===", "1;36"))
+        print(cur.raw_output)
+        return 0
+
+    if args.skip:
+        res = orch.skip_and_announce(speak=not args.no_speak)
+    elif args.repeat:
+        res = orch.repeat_current(speak=not args.no_speak)
+    else:
+        res = orch.pop_and_announce(speak=not args.no_speak)
+
+    if not res:
+        print("📭 FIFO 收件箱队列已空，没有待播报的新消息。")
+        return 0
+
+    item, announcement = res
+    print(f"🔊 播报 (#{item.id} | {item.session_name}): {announcement}")
+    return 0
+
+
+def cmd_say(args: argparse.Namespace) -> int:
+    orch = _build_orchestrator(args.config, args.db, no_speak=args.no_speak)
+    utterance = " ".join(args.utterance).strip()
+    results = orch.execute_voice_command(
+        utterance,
+        wait_dispatches=True,
+        speak=not args.no_speak,
+    )
+    print(json.dumps(results, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_console(args: argparse.Namespace) -> int:
+    orch = _build_orchestrator(args.config, args.db, no_speak=args.no_speak)
+
+    def _on_arrival(item: InboxItem) -> None:
+        # Non-intrusive terminal notification chime/banner when background job completes
+        sys.stdout.write(
+            f"\n🔔 [新消息入队 #{item.id}] 来自 {item.session_name} ({item.provider.value}) — "
+            f"当前待播队列共 {orch.store.pending_count()} 条（按回车按序收听）\n"
+        )
+        sys.stdout.flush()
+
+    if hasattr(orch, "add_inbox_listener"):
+        orch.add_inbox_listener(_on_arrival)
+    elif hasattr(orch, "_callbacks"):
+        orch._callbacks.append(_on_arrival)
+
+    last_feedback: Optional[str] = "输入自然语言或语音听写指令（例如：“让 paper 检查实验结果；把 paper 思考强度调成高”），直接回车播报队列下一条。"
+
+    try:
+        while True:
+            print("\n" + render_dashboard(orch, last_feedback=last_feedback))
+            try:
+                raw = orch.voice.listen_once("🎙️ 指令 (回车=播报下一条, h=帮助, q=退出) > ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print("\n👋 正在退出 VoicePilot 控制台...")
+                break
+
+            if not raw or raw.lower() in {"n", "next"}:
+                res = orch.pop_and_announce()
+                if res:
+                    _, announcement = res
+                    last_feedback = f"🔊 {announcement}"
+                else:
+                    last_feedback = "📭 队列暂无未读新消息。"
+                continue
+
+            low = raw.lower()
+            if low in {"q", "quit", "exit", "退出"}:
+                print("👋 已退出 VoicePilot。")
+                break
+            if low in {"s", "skip"}:
+                res = orch.skip_and_announce()
+                last_feedback = f"⏭️ 已跳过上一条。{res[1]}" if res else "⏭️ 已跳过当前消息，队列已空。"
+                continue
+            if low in {"r", "repeat"}:
+                res = orch.repeat_current()
+                last_feedback = f"🔁 重播: {res[1]}" if res else "当前没有正在阅读的消息。"
+                continue
+            if low in {"d", "details"}:
+                cur = orch.store.get_current_reading()
+                if cur:
+                    print(_c(f"\n─── #{cur.id} [{cur.session_name}] 原始完整输出 ───", "1;35"))
+                    print(cur.raw_output)
+                    print(_c("────────────────────────────────────────────", "1;35"))
+                    last_feedback = f"已展开 #{cur.id} [{cur.session_name}] 的完整输出。"
+                else:
+                    last_feedback = "当前没有正在处理的消息可展开，请先按回车取出队首消息。"
+                continue
+            if low in {"m", "mute"}:
+                orch.voice.dry_run = not orch.voice.dry_run
+                orch.settings.auto_speak = not orch.voice.dry_run
+                state_str = "静音" if orch.voice.dry_run else "开启语音朗读"
+                last_feedback = f"已切换语音状态为：{state_str}"
+                continue
+            if low in {"h", "help", "帮助"}:
+                last_feedback = (
+                    "常用语音/文本口令示例：\n"
+                    "  • 派活: “让 frontend 检查登录表单；告诉 backend 跑一下单元测试”\n"
+                    "  • 调参: “把 backend 的模型改成 o3，思考强度改成高” / “set paper model neon effort xhigh”\n"
+                    "  • 审批当前播报项: 直接说 “同意，按方案一修改并跑测试”\n"
+                    "  • 队列控制: “下一条” / “跳过” / “重念” / “详细”"
+                )
+                continue
+
+            results = orch.execute_voice_command(raw, wait_dispatches=False)
+            summaries = []
+            for r in results:
+                msg = r.get("message") or r.get("announcement") or json.dumps(r, ensure_ascii=False)
+                summaries.append(str(msg))
+                if r.get("action") == "quit":
+                    print("👋 已退出 VoicePilot。")
+                    return 0
+            last_feedback = "\n".join(summaries) if summaries else "指令已执行。"
+    finally:
+        orch.voice.stop_speaking()
+    return 0
+
+
+def cmd_mcp(args: argparse.Namespace) -> int:
+    from voicepilot.mcp_server import run_mcp_server
+
+    run_mcp_server(db_path=args.db, config_path=args.config)
+    return 0
+
+
+def cmd_install_plugin(_args: argparse.Namespace) -> int:
+    import shutil as _shutil
+
+    repo_root = Path(__file__).resolve().parents[2]
+    src_plugin = repo_root / "antigravity-plugin"
+    dst_plugin = Path.home() / ".gemini" / "config" / "plugins" / "voicepilot"
+    dst_plugin.parent.mkdir(parents=True, exist_ok=True)
+    if dst_plugin.exists():
+        _shutil.rmtree(dst_plugin)
+    _shutil.copytree(src_plugin, dst_plugin)
+    mcp_cfg = {
+        "mcpServers": {
+            "voicepilot-mcp": {
+                "command": sys.executable or "python3",
+                "args": [str(repo_root / "voicepilot"), "mcp"],
+            }
+        }
+    }
+    (dst_plugin / "mcp_config.json").write_text(
+        json.dumps(mcp_cfg, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    print(f"✅ 已将 VoicePilot 原生插件与 MCP 服务安装到: {dst_plugin}")
+    return 0
+
+
+def cmd_install_mcp(_args: argparse.Namespace) -> int:
+    repo_root = Path(__file__).resolve().parents[2]
+    launcher = repo_root / "voicepilot"
+    entry = {
+        "mcpServers": {
+            "voicepilot": {
+                "command": "python3",
+                "args": [str(launcher), "mcp"],
+            }
+        }
+    }
+    print(_c("将以下配置加入 Antigravity / Claude Code 的 MCP 配置，即可在主对话（含原生 Voice Mode）直接语音指挥多平台会话：", "1;36"))
+    print(json.dumps(entry, indent=2, ensure_ascii=False))
+    print("\n或者在终端一键挂载到 Antigravity:")
+    print(_c(f"  agy mcp add voicepilot -- python3 {launcher} mcp", "1;32"))
+    return 0
+
+
+def cmd_demo(args: argparse.Namespace) -> int:
+    """Run an instant multi-project FIFO queue & model/effort tuning walkthrough."""
+    demo_db = args.db or "/tmp/voicepilot_demo.db"
+    if Path(demo_db).exists() and not args.db:
+        Path(demo_db).unlink()
+    orch = _build_orchestrator(db_path=demo_db, no_speak=args.no_speak)
+
+    print(_c("🎬 启动 VoicePilot 多项目跨平台调度与严格 FIFO 语音队列演示...", "1;36"))
+    orch.register_session("ecoxplain", "mock", "~/Desktop/EcoXplain", model="carbon", effort="medium", extra={"delay_sec": 0.15})
+    orch.register_session("api_chatgpt", "mock", "~/Desktop/proxy-lab", model="o3", effort="high", extra={"delay_sec": 0.05})
+    orch.register_session("ui_claude", "mock", "~/Desktop/jiaxin2006.github.io", model="sonnet", effort="low", extra={"delay_sec": 0.10})
+
+    print("1️⃣ 同时向 3 个不同项目文件夹并发下发任务（注意 api_chatgpt 耗时最短将最先完成）...")
+    orch.dispatch("ecoxplain", "整理实验对比指标，完成后请确认是否生成图表？", wait=False)
+    orch.dispatch("api_chatgpt", "排查代理连接池超时问题", wait=False)
+    orch.dispatch("ui_claude", "优化首页移动端排版", wait=False)
+    orch.wait_all(timeout=5.0)
+
+    print(f"\n2️⃣ 后台全部返回，当前 FIFO 待播队列共 {orch.store.pending_count()} 条。动态调整 ecoxplain 模型与思考强度：")
+    orch.execute_voice_command("把 ecoxplain 的模型改成 neon，思考强度调成极高", speak=False)
+    print(render_dashboard(orch))
+
+    print("\n3️⃣ 按严格到达先后顺序（FIFO）逐条弹出播报并处理：")
+    step = 1
+    while orch.store.pending_count() > 0:
+        res = orch.pop_and_announce(speak=not args.no_speak)
+        if not res:
+            break
+        item, announcement = res
+        print(f"  [{step}] 🔊 {announcement}")
+        step += 1
+        time.sleep(0.05)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="voicepilot",
+        description="VoicePilot: 跨 AI Agent 平台（Antigravity / ChatGPT / Claude Code）语音总控与严格 FIFO 听审队列",
+    )
+    parser.add_argument("--config", help="TOML 配置文件路径 (默认 ./voicepilot.toml 或 ~/.voicepilot/config.toml)")
+    parser.add_argument("--db", help="SQLite 状态库路径 (默认 ~/.voicepilot/state.db)")
+    parser.add_argument("--no-speak", action="store_true", help="禁用本地 TTS 语音朗读（仅文本输出）")
+
+    sub = parser.add_subparsers(dest="subcommand")
+
+    sub.add_parser("console", help="启动交互式终端语音调度总台 (默认)")
+    sub.add_parser("sync", help="自动扫描并接管本机正在运行/已有的 Antigravity / ChatGPT / Claude 会话")
+    sub.add_parser("doctor", help="检测本机 Antigravity / ChatGPT(Codex) / Claude Code 登录复用状态")
+    sub.add_parser("mcp", help="作为 MCP Server 启动，让当前 Antigravity 主窗口直接指挥跨平台多会话")
+    sub.add_parser("install-plugin", help="一键安装 VoicePilot 插件与 MCP 到本机 Antigravity")
+    sub.add_parser("install-mcp", help="输出一键挂载到 Antigravity / Claude Code 主窗口的 MCP 配置命令")
+    sub.add_parser("list", help="查看所有纳管项目会话与当前 FIFO 队列面板")
+    sub.add_parser("demo", help="运行跨项目并发派活 + 模型/思考强度切换 + FIFO 顺序播报演示")
+
+    p_add = sub.add_parser("add", help="注册一个项目目录会话")
+    p_add.add_argument("name", help="会话短名称 (如 frontend, backend, paper)")
+    p_add.add_argument("--provider", "-p", required=True, help="Agent 平台: antigravity(agy) | chatgpt(codex) | claude | mock")
+    p_add.add_argument("--dir", "-d", required=True, help="项目文件夹路径")
+    p_add.add_argument("--model", "-m", help="指定模型 (如 neon, carbon, o3, gpt-5, sonnet, opus)")
+    p_add.add_argument("--effort", "-e", default="medium", help="思考强度: none | low | medium | high | xhigh | max")
+    p_add.add_argument("--mode", default="auto", help="执行模式: auto | plan | accept-edits")
+
+    p_set = sub.add_parser("set", help="动态调整已有会话的模型、思考强度或平台")
+    p_set.add_argument("name", help="会话短名称")
+    p_set.add_argument("--model", "-m", help="新模型名 (传空串恢复默认)")
+    p_set.add_argument("--effort", "-e", help="新思考强度: none | low | medium | high | xhigh | max")
+    p_set.add_argument("--mode", help="新执行模式: auto | plan | accept-edits")
+    p_set.add_argument("--provider", "-p", help="切换底层 Agent 平台")
+    p_set.add_argument("--dir", "-d", help="切换项目目录")
+    p_set.add_argument("--reset", action="store_true", help="重置底层多轮会话 ID")
+
+    p_send = sub.add_parser("send", help="向指定项目会话发送指令")
+    p_send.add_argument("name", help="目标会话短名称")
+    p_send.add_argument("prompt", nargs="+", help="指令内容")
+    p_send.add_argument("--wait", action="store_true", default=True, help="等待完成后入队")
+    p_send.add_argument("--announce", action="store_true", help="完成后立即弹出并朗读")
+
+    p_next = sub.add_parser("next", help="按严格 FIFO 顺序取出并朗读下一条返回消息")
+    p_next.add_argument("--skip", action="store_true", help="跳过当前消息并播报下一条")
+    p_next.add_argument("--repeat", action="store_true", help="重新朗读当前消息")
+    p_next.add_argument("--details", action="store_true", help="打印当前消息的完整原始输出/Diff")
+
+    p_say = sub.add_parser("say", help="直接解析并执行一句自然语言多意图语音口令")
+    p_say.add_argument("utterance", nargs="+", help="口语指令文本")
+
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    cmd = args.subcommand or "console"
+
+    dispatch_map = {
+        "console": cmd_console,
+        "sync": cmd_sync,
+        "doctor": cmd_doctor,
+        "add": cmd_add,
+        "set": cmd_set,
+        "list": cmd_list,
+        "send": cmd_send,
+        "next": cmd_next,
+        "say": cmd_say,
+        "mcp": cmd_mcp,
+        "install-plugin": cmd_install_plugin,
+        "install-mcp": cmd_install_mcp,
+        "demo": cmd_demo,
+    }
+    handler = dispatch_map.get(cmd)
+    if not handler:
+        parser.print_help()
+        return 1
+    try:
+        return handler(args)
+    except (KeyError, ValueError) as exc:
+        print(f"❌ 错误: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,103 @@
+# ============================================================================
+# VoicePilot 示例配置文件 / Example Configuration
+# ============================================================================
+# 将此文件复制为 `./voicepilot.toml` 或 `~/.voicepilot/config.toml` 即可生效。
+# Copy this file to `./voicepilot.toml` or `~/.voicepilot/config.toml` to use.
+# 也可以通过环境变量 `VOICEPILOT_CONFIG=/path/to/config.toml` 指定配置路径。
+# ============================================================================
+
+[voicepilot]
+# ----------------------------------------------------------------------------
+# 1. 中枢调度大脑 / Orchestrator Brain
+# ----------------------------------------------------------------------------
+# 选择用哪个平台的订阅大脑来当总调度员（可选: "agy" | "chatgpt" | "claude"）
+# Pick which agent platform acts as the central voice orchestrator:
+#   - "agy"     : Google Antigravity (`agy` CLI / GEMINI_API_KEY)
+#   - "chatgpt" : ChatGPT / Codex (`codex` CLI 订阅登录 / OPENAI_API_KEY)
+#   - "claude"  : Claude Code (`claude` CLI 订阅登录 / ANTHROPIC_API_KEY)
+orchestrator = "agy"
+
+# 可选：指定中枢路由使用的模型（留空则使用该平台默认高速模型）
+# Optional: override model used when `use_llm_router = true` (empty = default)
+orchestrator_model = ""
+
+# 是否启用大模型自然语言意图路由（false = 零延迟本地规则路由；true = 规则 + LLM 兜底）
+# Enable LLM fallback intent routing when rule-based parsing is ambiguous
+use_llm_router = false
+
+# ----------------------------------------------------------------------------
+# 2. 语音播报与识别 / Voice I/O (TTS & STT)
+# ----------------------------------------------------------------------------
+# TTS 播报引擎 / Text-to-Speech engine:
+#   - "auto"  : 自动选择最佳可用引擎 (edge-tts -> macOS `say` -> 终端静音打印)
+#   - "macos" : 强制使用 macOS 原生 `say` 离线语音（零延迟）
+#   - "edge"  : 使用神经语音 `edge-tts`（需安装 `pip install -e ".[voice]"`）
+#   - "none"  : 仅文字显示，不发声
+tts_engine = "auto"
+
+# 语速（词/分钟，macOS `say` 推荐 190~230）
+# Speech rate in words per minute
+tts_rate = 205
+
+# 指定音色名称（留空自动匹配中英文系统音色，如 macOS "Tingting" 或 Edge "zh-CN-XiaoxiaoNeural"）
+# Optional voice identifier (leave empty for automatic Chinese/English voice)
+tts_voice = ""
+
+# STT 语音输入引擎 / Speech-to-Text engine:
+#   - "auto"    : 自动检测本地麦克风与 faster-whisper，不可用时回退键盘/系统听写输入
+#   - "whisper" : 使用本地 faster-whisper 离线语音转文字
+#   - "stdin"   : 键盘输入（可直接配合 macOS Fn+Fn 系统语音听写使用！）
+stt_engine = "auto"
+
+# 收到或弹出新消息时是否自动朗读摘要
+# Automatically speak inbox summaries aloud
+auto_speak = true
+
+# 状态数据库路径（默认 ~/.voicepilot/state.db，支持多终端并发 WAL 队列）
+# SQLite state store & strict FIFO inbox database path
+# db_path = "~/.voicepilot/state.db"
+
+
+# ============================================================================
+# 3. 托管项目会话列表 / Managed Project Sessions
+# ============================================================================
+# 每个 `[projects.<会话名>]` 绑定一个本地文件夹、所属 AI 平台、指定模型与思考力度。
+# 你随时可以通过语音指令动态切换，例如：
+#   “把后端会话的模型换成 claude-opus-4-6，思考深度调成 xhigh”
+#   “给前端发消息：把登录表单改成响应式布局”
+#
+# 参数说明 / Session Fields:
+#   - path   : 项目目录 / Project folder path
+#   - agent  : "agy" | "chatgpt" | "claude" | "mock"
+#   - model  : 模型名称（留空使用平台默认模型 / empty = platform default）
+#   - effort : 思考力度 / Reasoning effort ("low" | "medium" | "high" | "xhigh")
+#   - mode   : 执行策略 / Execution mode ("auto" | "plan" | "accept-edits")
+# ============================================================================
+
+[projects.backend]
+path = "~/Projects/api-server"
+agent = "claude"
+model = "claude-sonnet-4-6"
+effort = "high"
+mode = "auto"
+
+[projects.frontend]
+path = "~/Projects/web-dashboard"
+agent = "agy"
+model = "gemini-2.5-pro"
+effort = "medium"
+mode = "accept-edits"
+
+[projects.algorithm]
+path = "~/Projects/quant-research"
+agent = "chatgpt"
+model = "gpt-5.2-codex"
+effort = "xhigh"
+mode = "plan"
+
+[projects.docs]
+path = "~/Projects/product-docs"
+agent = "agy"
+model = ""
+effort = "low"
+mode = "auto"

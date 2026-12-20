@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "voicepilot-mcp": {
+      "command": "python3",
+      "args": [
+        "-m",
+        "voicepilot",
+        "mcp"
+      ]
+    }
+  }
+}
